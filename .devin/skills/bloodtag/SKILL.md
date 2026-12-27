@@ -1,6 +1,6 @@
 ---
 name: bloodtag
-description: Inspect, validate, patch, and Discogs-backfill metadata on MP3 (ID3v2.3/v2.4) and FLAC (Vorbis comments) audio files using the bloodtag CLI in this repository. Use when a user asks to read, fix, normalize, batch-edit, or backfill tags on audio files.
+description: Inspect, validate, patch, and Discogs-backfill metadata on MP3 (ID3v2.2/v2.3/v2.4) and FLAC (Vorbis comments) audio files using the bloodtag CLI in this repository. Use when a user asks to read, fix, normalize, batch-edit, or backfill tags on audio files.
 ---
 
 # bloodtag
@@ -90,10 +90,17 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
 on Discogs and fill empty canonical fields:
 
 - Search: `album_artist`/`artist` + `album`, else `artist` + `track` (title).
-  Search hits are scored on artist alignment, then the top candidates (up to
-  5) are fetched and re-scored on artist match, tracklist match (exact title +
-  mix descriptor > base title > no match), and audio-duration proximity.
-  Earliest year is only a tiebreak among verified matches.
+  Candidate discovery is a rate-gated fallback ladder for vinyl/12-inch singles:
+  strip trailing mix/version parentheses in the structured search title (but
+  keep the full title for tracklist scoring); if needed try
+  `release_title=<base title>` for albumless files; then free-text `q=` with
+  and without the mix descriptor. Stop once a pass has a real track match with
+  non-low confidence. Search hits are scored on artist alignment (including
+  token containment for credit variants), then the top candidates (up to 5 per
+  pass) are fetched and re-scored on artist match, tracklist match (exact
+  title + mix descriptor > base title > no match), and audio-duration
+  proximity. Earliest year is a tiebreak among verified matches; tied score and
+  year use the smaller `duration_diff_s`.
 - Matching is punctuation-insensitive (`"Damn It"` ≈ `"Damn' It"`), preserves
   mix descriptors (`(Fly Version)`), strips ` (N)` artist suffixes, and only
   writes `disc_number`/`disc_total` on multi-disc releases.
@@ -105,6 +112,10 @@ on Discogs and fill empty canonical fields:
   manifest `"acoustid"`) fingerprints the audio via `fpcalc`, queries
   api.acoustid.org, and can pin/seed the Discogs match
   (`source: "acoustid+discogs"`) or fill fields directly (`"acoustid"`).
+  Non-compilation releasegroups are preferred. If only a compilation is linked,
+  its MusicBrainz pin and album are not used to seed Discogs (so the original
+  single/album year can win); compilation metadata is only a no-Discogs-hit
+  fallback.
 - Fills: `title` (matched tracklist title, falling back to AcoustID when no
   tracklist row matches), `artist`, `album_artist`, `album`, `date`/`year`
   (from `released`), `genre` (from `styles`, fallback `genres`), `comment`
@@ -112,7 +123,8 @@ on Discogs and fill empty canonical fields:
   (matched tracklist position by normalized title).
 - **Rate limit:** API calls are spaced ≥ `interval_ms` (default 1100 ms) apart —
   do not parallelize or shorten this for bulk runs; Discogs allows 60 req/min.
-  Each file costs one search plus up to five release fetches.
+  A successful file usually costs one search plus up to five release fetches;
+  fallback passes can add rate-gated searches/fetches.
 - **Auth:** `--token`, manifest `discogs.token`, or `DISCOGS_TOKEN`. If the user
   hasn't supplied a token, ask for one (Discogs → Settings → Developers →
   generate a personal access token) rather than guessing.
@@ -139,15 +151,18 @@ on Discogs and fill empty canonical fields:
 ## Safety semantics (do not bypass)
 
 - Default writes create a sibling backup, then atomic-rename the target.
-- MP3 audio bytes, ID3v1 trailer, and unknown frames are preserved
-  byte-for-byte; FLAC non-comment blocks are preserved.
+- MP3 audio bytes, ID3v1 trailer, and unknown v2.3/v2.4 frames are preserved
+  byte-for-byte; FLAC non-comment blocks are preserved. ID3v2.2 is read and
+  upgraded on write: unmappable three-character frames are listed in
+  `unsupported`, dropped rather than emitted corruptly, and warned about.
 - Rejected rather than rewritten: ID3v2 extended headers, unsynchronisation,
   compressed/encrypted frames. Non-MP3/FLAC inputs error `unsupported`.
-- Output MP3 tags normalize to ID3v2.4 UTF-8.
+- Output MP3 tags normalize to ID3v2.4 UTF-8 (including v2.2/v2.3 upgrades;
+  v2.2 `PIC` becomes APIC with `image/jpeg`/`image/png` MIME types).
 
 ## Repo layout
 
 `main.blood` CLI/batch pipeline · `discogs.blood` Discogs client + scoring ·
 `acoustid.blood` fpcalc/AcoustID/MusicBrainz preflight ·
-`model.blood` types · `mp3.blood`/`flac.blood` parsers · `tags.blood` patch
-logic · `bloodtag_tests.blood` tests · `schemas/` JSON Schemas for the contract.
+`model.blood` types, `mp3.blood` ID3v2.2/v2.3/v2.4 parser/upgrader, `flac.blood` parser, `tags.blood` patch
+logic, `bloodtag_tests.blood` tests, `schemas/` JSON Schemas for the contract.

@@ -33,8 +33,10 @@ sources:
 # Rules that must not be bypassed
 
 - Default writes create a sibling backup, then atomic-rename the target.
-- MP3 audio bytes, ID3v1 trailer, and unknown frames are preserved
-  byte-for-byte; FLAC non-comment blocks are preserved.
+- MP3 audio bytes, ID3v1 trailer, and unknown v2.3/v2.4 frames are preserved
+  byte-for-byte; FLAC non-comment blocks are preserved. ID3v2.2 input upgrades
+  to v2.4 on write; unmappable three-character frames are reported and dropped
+  with a warning rather than emitted corruptly.
 - Rejected rather than rewritten: ID3v2 extended headers, unsynchronisation,
   compressed/encrypted frames. Non-MP3/FLAC inputs error `unsupported`.
-- Output MP3 tags normalize to ID3v2.4 UTF-8.
+- Output MP3 tags normalize to ID3v2.4 UTF-8 (including v2.2/v2.3 upgrades).

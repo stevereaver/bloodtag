@@ -333,6 +333,7 @@ test "dg_build_patch falls back to AcoustID title without a track hit" {
         artist: "Pink Floyd".clone(),
         title: "AcoustID Title".clone(),
         album: "Wish You Were Here".clone(),
+        album_is_compilation: false,
         date: "1975-09-12".clone(),
         duration_s: 400.0,
         score: 0.95,
@@ -351,6 +352,7 @@ test "dg_build_patch does not overwrite existing title with AcoustID fallback" {
         artist: "Pink Floyd".clone(),
         title: "AcoustID Title".clone(),
         album: "Wish You Were Here".clone(),
+        album_is_compilation: false,
         date: "1975-09-12".clone(),
         duration_s: 400.0,
         score: 0.95,
@@ -593,6 +595,7 @@ test "aid_select_json decodes releasegroups with object date" {
             assert p.title == "Love Come Down (PG Tips Anthem mix)"
             assert p.artist == "Alison Limerick"
             assert p.album == "Club Classics"
+            assert p.album_is_compilation
             assert p.date == "1996-07-15"
             assert p.mb_release_id == "895ab118-6d46-4101-8e4d-8706244d272a"
         },
@@ -625,4 +628,267 @@ test "mb_discogs_id extracts release id from url-rels" {
     assert mb_discogs_id(body) == .Some(12345u64)
     assert mb_discogs_id("{}") == .None
     assert mb_discogs_id("not json") == .None
+}
+
+
+fn frame22(id: str, move body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(id))
+    let n: u64 = body.len()
+    out.push(((n >> 16u64) & 255u64).to_u8())
+    out.push(((n >> 8u64) & 255u64).to_u8())
+    out.push((n & 255u64).to_u8())
+    out.push_bytes(body)
+    out
+}
+
+fn text22_frame(id: str, text: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push(0u8)
+    body.push_bytes(std.bytes.of_str(text))
+    frame22(id, body)
+}
+
+fn comm22_body(text: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push(0u8)
+    body.push_bytes(b"eng")
+    body.push(0u8)
+    body.push_bytes(std.bytes.of_str(text))
+    body
+}
+
+fn pic22_body() -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push(0u8)
+    body.push_bytes(b"JPG")
+    body.push(3u8)
+    body.push(0u8)
+    body.push_bytes(b"JPEG-BYTES")
+    body
+}
+
+fn unknown22_body() -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push(1u8)
+    body.push(2u8)
+    body.push(3u8)
+    body
+}
+
+fn mp3_v22_fixture() -> Vec<u8> {
+    let tag: Vec<u8> = []
+    tag.push_bytes(text22_frame("TT2", "V2 Song"))
+    tag.push_bytes(text22_frame("TP1", "V2 Artist"))
+    tag.push_bytes(text22_frame("TYE", "1994"))
+    tag.push_bytes(frame22("COM", comm22_body("V2 Comment")))
+    tag.push_bytes(frame22("PIC", pic22_body()))
+    tag.push_bytes(frame22("XYZ", unknown22_body()))
+    let out: Vec<u8> = []
+    out.push_bytes(b"ID3")
+    out.push(2u8)
+    out.push(0u8)
+    out.push(0u8)
+    push_ss(mut out, tag.len())
+    out.push_bytes(tag)
+    out.push_bytes(b"\xff\xfb\x90\x64AUDIO-DATA")
+    out
+}
+
+test "parse_mp3 reads ID3v2.2 canonical frames and PIC" {
+    let doc: Mp3Doc = parse_mp3(mp3_v22_fixture())?
+    assert doc.has_tag
+    assert doc.major == 2u64
+    assert doc.frames.len() == 6u64
+    assert doc.unsupported.contains("XYZ")
+    let c: Canonical = canonical_from_mp3(doc)?
+    assert c.title == .Some("V2 Song")
+    assert c.artist == .Some("V2 Artist")
+    assert c.year == .Some("1994")
+    assert c.comment == .Some("V2 Comment")
+    assert c.pictures.len() == 1u64
+    assert c.pictures[0].mime_type == "image/jpeg"
+    assert c.pictures[0].data == b"JPEG-BYTES"
+}
+
+test "inspect reports ID3v2.2 version" {
+    let rep: TagOk = inspect_bytes("x.mp3", mp3_v22_fixture(), "get")?
+    assert rep.version == .Some("2.2")
+    assert rep.unsupported.contains("XYZ")
+}
+
+test "ID3v2.2 rewrite upgrades to v2.4 and drops unknown three-byte frames" {
+    let doc: Mp3Doc = parse_mp3(mp3_v22_fixture())?
+    let c: Canonical = canonical_from_mp3(doc)?
+    let doc2: Mp3Doc = apply_patch_mp3(doc, c)
+    let warnings: Vec<str> = doc2.warnings.clone()
+    assert warnings.len() == 1u64
+    assert warnings[0].contains("ID3v2.2")
+    assert warnings[0].contains("XYZ")
+    let bytes: Vec<u8> = serialize_mp3(doc2, c)?
+    let doc3: Mp3Doc = parse_mp3(bytes)?
+    assert doc3.major == 4u64
+    assert !doc3.unsupported.contains("XYZ")
+    for i in 0..doc3.frames.len() {
+        assert doc3.frames[i].id.len == 4u64
+    }
+    let c3: Canonical = canonical_from_mp3(doc3)?
+    assert c3.title == .Some("V2 Song")
+    assert c3.artist == .Some("V2 Artist")
+    assert c3.year == .Some("1994")
+    assert c3.comment == .Some("V2 Comment")
+    assert c3.pictures.len() == 1u64
+    assert c3.pictures[0].mime_type == "image/jpeg"
+}
+
+
+test "artist matching uses token containment rather than substrings" {
+    assert artist_level("Fire", "Earth, Wind & Fire") == 0u64
+    assert artist_level("Badman & N.D.X", "The Badman Presents N.D.X.") == 2u64
+    assert artist_level("Fire", "Fire") == 3u64
+}
+
+test "dg_lookup pass1 searches base title but scores full mix" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Artist&track=My+Song" }, 200, "{\"results\":[{\"id\":20,\"type\":\"release\",\"title\":\"Artist - My Song\",\"year\":\"1994\"}]}")
+        http.ClientStubCtrl.on_get("/releases/20", 200, "{\"id\":20,\"title\":\"My Song\",\"artists\":[{\"name\":\"Artist\"}],\"released\":\"1994-02-01\",\"tracklist\":[{\"position\":\"A1\",\"title\":\"My Song (Extended Mix)\",\"type_\":\"track\",\"duration\":\"6:00\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/20\"}")
+        let c: Canonical = std.Default.default()
+        c.artist = .Some("Artist")
+        c.title = .Some("My Song (Extended Mix)")
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 20u64
+        assert lookup.confidence_level != "low"
+        match lookup.hit {
+            .Some(h) => {
+                assert h.title == "My Song (Extended Mix)"
+                assert h.score == 4u64
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "dg_lookup falls back from track search to release_title search" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Artist&track=Club+Song" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Artist&release_title=Club+Song" }, 200, "{\"results\":[{\"id\":30,\"type\":\"release\",\"title\":\"Artist - Club Song\",\"year\":\"1993\"}]}")
+        http.ClientStubCtrl.on_get("/releases/30", 200, "{\"id\":30,\"title\":\"Club Song\",\"artists\":[{\"name\":\"Artist\"}],\"released\":\"1993-05-01\",\"tracklist\":[{\"position\":\"A1\",\"title\":\"Club Song (Club Mix)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/30\"}")
+        let c: Canonical = std.Default.default()
+        c.artist = .Some("Artist")
+        c.title = .Some("Club Song (Club Mix)")
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 30u64
+        assert lookup.hit.is_some()
+        assert lookup.patch.year == .Some("1993")
+    }
+}
+
+test "dg_lookup falls back to free-text q search with mix terms" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Artist&track=Club+Song" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Artist&release_title=Club+Song" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&q=Artist+Club+Song+Club+Mix" }, 200, "{\"results\":[{\"id\":40,\"type\":\"release\",\"title\":\"Artist - Club Song\",\"year\":\"1992\"}]}")
+        http.ClientStubCtrl.on_get("/releases/40", 200, "{\"id\":40,\"title\":\"Club Song\",\"artists\":[{\"name\":\"Artist\"}],\"released\":\"1992-01-01\",\"tracklist\":[{\"position\":\"A1\",\"title\":\"Club Song (Club Mix)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/40\"}")
+        let c: Canonical = std.Default.default()
+        c.artist = .Some("Artist")
+        c.title = .Some("Club Song (Club Mix)")
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 40u64
+        assert lookup.hit.is_some()
+    }
+}
+
+test "dg_lookup duration difference breaks candidate ties" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Artist&track=Song" }, 200, "{\"results\":[{\"id\":51,\"type\":\"release\",\"title\":\"Artist - Song\",\"year\":\"1994\"},{\"id\":52,\"type\":\"release\",\"title\":\"Artist - Song\",\"year\":\"1994\"}]}")
+        http.ClientStubCtrl.on_get("/releases/51", 200, "{\"id\":51,\"title\":\"Song\",\"artists\":[{\"name\":\"Artist\"}],\"released\":\"1994-01-01\",\"tracklist\":[{\"position\":\"A1\",\"title\":\"Song\",\"type_\":\"track\",\"duration\":\"4:02\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/51\"}")
+        http.ClientStubCtrl.on_get("/releases/52", 200, "{\"id\":52,\"title\":\"Song\",\"artists\":[{\"name\":\"Artist\"}],\"released\":\"1994-01-01\",\"tracklist\":[{\"position\":\"A1\",\"title\":\"Song\",\"type_\":\"track\",\"duration\":\"4:01\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/52\"}")
+        let c: Canonical = std.Default.default()
+        c.artist = .Some("Artist")
+        c.title = .Some("Song")
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .Some(240.0), release_id: .None, aid: .None }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 52u64
+        assert lookup.candidates[0].duration_diff == .Some(1.0)
+    }
+}
+
+
+test "aid_select_json prefers a non-compilation releasegroup" {
+    let body: str = "{\"status\":\"ok\",\"results\":[{\"score\":0.94,\"recordings\":[{\"id\":\"r1\",\"title\":\"Original Song\",\"artists\":[{\"name\":\"Artist\"}],\"releasegroups\":[{\"id\":\"gc\",\"title\":\"Club Classics\",\"type\":\"Album\",\"secondarytypes\":[\"Compilation\"],\"releases\":[{\"id\":\"mbc\",\"title\":\"Club Classics\",\"date\":\"1996\"}]},{\"id\":\"gs\",\"title\":\"Original Song\",\"type\":\"Single\",\"secondarytypes\":[],\"releases\":[{\"id\":\"mbs\",\"title\":\"Original Song\",\"date\":\"1994\"}]}]}]}]}"
+    let (pick, best): (Option<AidPick>, f64) = aid_select_json(body, 0.8, 240.0)
+    assert best == 0.94
+    match pick {
+        .Some(p) => {
+            assert p.album == "Original Song"
+            assert !p.album_is_compilation
+            assert p.date == "1994"
+            assert p.mb_release_id == "mbs"
+        },
+        .None => assert false,
+    }
+}
+
+test "aid_should_pin rejects compilation release pins" {
+    assert !aid_should_pin("mb-release", true)
+    assert aid_should_pin("mb-release", false)
+    assert !aid_should_pin("", false)
+}
+
+test "dg_lookup acoustid compilation seeds search without compilation album" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Alison+Limerick&track=Love+Come+Down" }, 200, "{\"results\":[{\"id\":60,\"type\":\"release\",\"title\":\"Alison Limerick - Love Come Down\",\"year\":\"1994\"}]}")
+        http.ClientStubCtrl.on_get("/releases/60", 200, "{\"id\":60,\"title\":\"Love Come Down\",\"artists\":[{\"name\":\"Alison Limerick\"}],\"released\":\"1994-03-01\",\"genres\":[\"Electronic\"],\"styles\":[\"House\"],\"tracklist\":[{\"position\":\"A1\",\"title\":\"Love Come Down (PG Tips Anthem mix)\",\"type_\":\"track\",\"duration\":\"7:32\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/60\"}")
+        let c: Canonical = std.Default.default()
+        let aid: AidInfo = AidInfo {
+            artist: "Alison Limerick".clone(),
+            title: "Love Come Down (PG Tips Anthem mix)".clone(),
+            album: "Club Classics".clone(),
+            album_is_compilation: true,
+            date: "1996-07-15".clone(),
+            duration_s: 452.0,
+            score: 0.95,
+            discogs_release_id: .Some(999u64),
+        }
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .Some(452.0), release_id: .None, aid: .Some(aid) }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 60u64
+        assert lookup.patch.year == .Some("1994")
+        assert lookup.patch.album == .Some("Love Come Down")
+        assert lookup.source == "acoustid+discogs"
+    }
+}
+
+test "dg_lookup keeps compilation metadata only as acoustid fallback" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Alison+Limerick&track=Love+Come+Down" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Alison+Limerick&release_title=Love+Come+Down" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&q=Alison+Limerick+Love+Come+Down+PG+Tips+Anthem+mix" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&q=Alison+Limerick+Love+Come+Down" }, 200, "{\"results\":[]}")
+        let c: Canonical = std.Default.default()
+        let aid: AidInfo = AidInfo {
+            artist: "Alison Limerick".clone(),
+            title: "Love Come Down (PG Tips Anthem mix)".clone(),
+            album: "Club Classics".clone(),
+            album_is_compilation: true,
+            date: "1996-07-15".clone(),
+            duration_s: 452.0,
+            score: 0.95,
+            discogs_release_id: .None,
+        }
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .Some(452.0), release_id: .None, aid: .Some(aid) }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.source == "acoustid"
+        assert lookup.patch.album == .Some("Club Classics")
+        assert lookup.patch.year == .Some("1996")
+    }
 }

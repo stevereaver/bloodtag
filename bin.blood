@@ -222,9 +222,19 @@ pub fn parse_pair(value: str) -> (Option<u64>, Option<u64>) {
     (n, t)
 }
 
+/// Converts three ASCII bytes to an ID3v2.2 frame id string.
+pub fn ascii3(d: [u8], at: u64) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(d[at..at + 3u64])?
+}
+
 /// Converts four ASCII bytes to a frame id string.
 pub fn ascii4(d: [u8], at: u64) -> str fails { std.Malformed } {
     std.text.from_utf8_slice(d[at..at + 4u64])?
+}
+
+/// Returns whether an ID3v2.2 frame id is all zero padding.
+pub fn is_zero_id3(d: [u8], at: u64) -> bool {
+    d[at] == 0u8 && d[at + 1u64] == 0u8 && d[at + 2u64] == 0u8
 }
 
 /// Returns whether a frame id is all zero padding.

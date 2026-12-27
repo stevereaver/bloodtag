@@ -1,7 +1,7 @@
 ---
 type: CLI Tool
 title: bloodtag
-description: Windows command-line tool, written in Blood, that lets AI agents inspect, validate, and edit metadata on MP3 (ID3v2.3/v2.4) and FLAC (Vorbis comments + picture blocks) files. Every command prints one JSON object on stdout.
+description: Windows command-line tool, written in Blood, that lets AI agents inspect, validate, and edit metadata on MP3 (ID3v2.2/v2.3/v2.4) and FLAC (Vorbis comments + picture blocks) files. Every command prints one JSON object on stdout.
 resource: ../bloodtag.exe
 tags: [cli, audio, metadata, agent-tooling, blood]
 generated: { by: devin/swe-2-flash, at: "2026-12-27T07:35:00Z" }
@@ -53,5 +53,7 @@ developed against `blood` 0.0.24 on Windows x86_64; the package entry point is
   [schemas/](../schemas/) at the repo root.
 - Writes default to a sibling backup `<file>.bloodtag-backup` plus an atomic
   rename, then a re-parse verification (exit 4 on mismatch). `--dry-run`,
-  `--force`, and `--no-backup` modify this. See
+  `--force`, and `--no-backup` modify this. MP3 output is ID3v2.4 UTF-8;
+  ID3v2.2 input is read/upgraded, with unmappable three-character frames
+  dropped only after being reported. See
   [Audio formats and safety](internals/formats.md).

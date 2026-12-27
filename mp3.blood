@@ -47,6 +47,56 @@ fn split_id3v1(move data: Vec<u8>) -> (Vec<u8>, Option<Vec<u8>>) {
     (data, .None)
 }
 
+/// Canonical ID3v2.3/v2.4 id for a recognized ID3v2.2 three-letter frame,
+/// or an empty string when the frame is unknown.
+fn v22_canonical_id(id: str) -> str {
+    if id == "TT2" { return "TIT2" }
+    if id == "TP1" { return "TPE1" }
+    if id == "TAL" { return "TALB" }
+    if id == "TP2" { return "TPE2" }
+    if id == "TCM" { return "TCOM" }
+    if id == "TCO" { return "TCON" }
+    if id == "TRK" { return "TRCK" }
+    if id == "TPA" { return "TPOS" }
+    if id == "TYE" { return "TYER" }
+    if id == "COM" { return "COMM" }
+    if id == "ULT" { return "USLT" }
+    if id == "PIC" { return "APIC" }
+    ""
+}
+
+/// Converts an ID3v2.2 PIC body to the equivalent APIC body. PIC carries a
+/// three-byte image format (`JPG`, `PNG`, ...); APIC carries a NUL-terminated
+/// MIME type. The description terminator and image bytes are unchanged.
+fn pic_to_apic_body(move pic: Vec<u8>) -> Vec<u8> fails { AppError, std.Malformed } {
+    if pic.len() < 5u64 {
+        fail AppError { code: "malformed", message: "truncated PIC frame" }
+    }
+    let fmt: str = std.text.lower(std.text.from_utf8_slice(pic[1u64..4u64])?)
+    let mime: str = if fmt == "jpg" {
+        "image/jpeg"
+    } else if fmt == "png" {
+        "image/png"
+    } else if fmt == "gif" {
+        "image/gif"
+    } else if fmt == "bmp" {
+        "image/bmp"
+    } else {
+        let m: str = "image/"
+        m.push(fmt)
+        m
+    }
+    let w: std.bytes.Writer = std.bytes.Writer.with_capacity(pic.len() + mime.len + 2u64)
+    w.push_u8(pic[0u64])
+    w.push_bytes(std.bytes.of_str(mime))
+    w.push_u8(0u8)
+    w.push_u8(pic[4u64])
+    if pic.len() > 5u64 {
+        w.push_bytes(pic[5u64..pic.len()].to_vec())
+    }
+    w.into_vec()
+}
+
 /// Parses an MP3 file. Files without ID3v2 are accepted so `set` can prepend a tag.
 pub fn parse_mp3(move data: Vec<u8>) -> Mp3Doc fails { AppError, std.Malformed } {
     let (body, v1) = split_id3v1(move data)
@@ -58,20 +108,29 @@ pub fn parse_mp3(move data: Vec<u8>) -> Mp3Doc fails { AppError, std.Malformed }
         return Mp3Doc { has_tag: false, major: 0u64, flags: 0u64, frames: [], audio: body, id3v1: v1, unsupported: [], warnings: [] }
     }
     let major: u64 = body[3u64].to_u64()
-    if major != 3u64 && major != 4u64 {
+    if major != 2u64 && major != 3u64 && major != 4u64 {
         fail AppError { code: "unsupported", message: "unsupported ID3v2 major version" }
     }
     let flags: u64 = body[5u64].to_u64()
-    if flags & 64u64 != 0u64 {
-        fail AppError { code: "unsupported", message: "ID3v2 extended headers are not supported" }
-    }
-    if flags & 128u64 != 0u64 {
-        fail AppError { code: "unsupported", message: "ID3v2 unsynchronisation is not supported" }
+    if major == 2u64 {
+        if flags & 128u64 != 0u64 {
+            fail AppError { code: "unsupported", message: "ID3v2.2 unsynchronisation is not supported" }
+        }
+        if flags & 64u64 != 0u64 {
+            fail AppError { code: "unsupported", message: "ID3v2.2 compression is not supported" }
+        }
+    } else {
+        if flags & 64u64 != 0u64 {
+            fail AppError { code: "unsupported", message: "ID3v2 extended headers are not supported" }
+        }
+        if flags & 128u64 != 0u64 {
+            fail AppError { code: "unsupported", message: "ID3v2 unsynchronisation is not supported" }
+        }
     }
     let size: u64 = synchsafe(body, 6u64)
     let tag_end: u64 = 10u64 + size
     let audio_start: u64 = tag_end
-    if flags & 16u64 != 0u64 {
+    if major == 4u64 && flags & 16u64 != 0u64 {
         if tag_end + 10u64 > body.len() {
             fail AppError { code: "malformed", message: "ID3v2 footer exceeds file" }
         }
@@ -84,23 +143,48 @@ pub fn parse_mp3(move data: Vec<u8>) -> Mp3Doc fails { AppError, std.Malformed }
     let unsupported: Vec<str> = []
     let warnings: Vec<str> = []
     let pos: u64 = 10u64
-    while pos + 10u64 <= tag_end {
-        if is_zero_id(body, pos) { break }
-        let id: str = ascii4(body, pos)?
-        let fsize: u64 = if major == 4u64 { synchsafe(body, pos + 4u64) } else { be32(body, pos + 4u64) }
-        let fflags: u64 = be16(body, pos + 8u64)
-        if !frame_flag_safe(fflags, major) {
-            fail AppError { code: "unsupported", message: "ID3 frame compression, encryption, unsynchronisation, or grouping is not supported" }
+    if major == 2u64 {
+        // ID3v2.2 frame headers are six bytes: a three-character id and a
+        // three-byte big-endian size. There are no frame flags.
+        while pos + 6u64 <= tag_end {
+            if is_zero_id3(body, pos) { break }
+            let id22: str = ascii3(body, pos)?
+            let fsize: u64 = be24(body, pos + 3u64)
+            let bend: u64 = pos + 6u64 + fsize
+            if bend > tag_end {
+                fail AppError { code: "malformed", message: "ID3v2.2 frame exceeds tag" }
+            }
+            let mapped: str = v22_canonical_id(id22)
+            let fbody: Vec<u8> = body[pos + 6u64..bend].to_vec()
+            if id22 == "PIC" {
+                fbody = pic_to_apic_body(move fbody)?
+            }
+            let fid: str = if mapped.len > 0u64 { mapped } else { id22.clone() }
+            frames.push(Mp3Frame { id: fid.clone(), flags: 0u64, body: fbody })
+            if mapped.len == 0u64 && !unsupported.contains(id22.clone()) {
+                unsupported.push(id22.clone())
+            }
+            pos = bend
         }
-        let bend: u64 = pos + 10u64 + fsize
-        if bend > tag_end {
-            fail AppError { code: "malformed", message: "ID3 frame exceeds tag" }
+    } else {
+        while pos + 10u64 <= tag_end {
+            if is_zero_id(body, pos) { break }
+            let id: str = ascii4(body, pos)?
+            let fsize: u64 = if major == 4u64 { synchsafe(body, pos + 4u64) } else { be32(body, pos + 4u64) }
+            let fflags: u64 = be16(body, pos + 8u64)
+            if !frame_flag_safe(fflags, major) {
+                fail AppError { code: "unsupported", message: "ID3 frame compression, encryption, unsynchronisation, or grouping is not supported" }
+            }
+            let bend: u64 = pos + 10u64 + fsize
+            if bend > tag_end {
+                fail AppError { code: "malformed", message: "ID3 frame exceeds tag" }
+            }
+            frames.push(Mp3Frame { id: id.clone(), flags: fflags, body: body[pos + 10u64..bend].to_vec() })
+            if !is_canonical_id(id) && !unsupported.contains(id.clone()) {
+                unsupported.push(id.clone())
+            }
+            pos = bend
         }
-        frames.push(Mp3Frame { id: id.clone(), flags: fflags, body: body[pos + 10u64..bend].to_vec() })
-        if !is_canonical_id(id) && !unsupported.contains(id.clone()) {
-            unsupported.push(id.clone())
-        }
-        pos = bend
     }
     Mp3Doc {
         has_tag: true,
@@ -310,11 +394,27 @@ fn push_pair(move frames: Vec<Mp3Frame>, id: str, n: Option<u64>, total: Option<
 /// Applies a resolved canonical patch to an MP3 document and returns the document with rewritten frames.
 pub fn apply_patch_mp3(move doc: Mp3Doc, c: Canonical) -> Mp3Doc {
     let out: Vec<Mp3Frame> = []
+    let dropped_v22: Vec<str> = []
     for i in 0..doc.frames.len() {
         let id: str = doc.frames[i].id.clone()
         if !is_canonical_id(id.clone()) && id != LEGACY_YEAR {
+            // Unknown v2.2 ids are three bytes long and cannot be emitted in a
+            // v2.4 tag. Drop them on upgrade rather than corrupting the frame
+            // stream; they remain visible in `unsupported` on get/validate.
+            if doc.major == 2u64 && id.len != 4u64 {
+                if !dropped_v22.contains(id.clone()) { dropped_v22.push(id.clone()) }
+                continue
+            }
             out.push(Mp3Frame { id, flags: doc.frames[i].flags, body: doc.frames[i].body.clone() })
         }
+    }
+    if dropped_v22.len() > 0u64 {
+        let msg: str = "dropped unsupported ID3v2.2 frame(s) during upgrade to ID3v2.4: "
+        for i in 0..dropped_v22.len() {
+            if i > 0u64 { msg.push(", ") }
+            msg.push(dropped_v22[i].clone())
+        }
+        doc.warnings.push(msg)
     }
     let frames = out
     frames = push_opt_frame(move frames, "TIT2", c.title.clone())

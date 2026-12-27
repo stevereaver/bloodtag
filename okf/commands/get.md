@@ -24,7 +24,9 @@ with `command: "get"`. The response includes:
 - `raw` — summary of raw ID3 frames or FLAC blocks (`id`/`size` pairs).
 - `unsupported` — frames/fields that were recognized but not mapped.
 - `warnings` — non-fatal parse/consistency notes.
-- `format`, `version`, `id3v1` — detected container details.
+- `format`, `version`, `id3v1` -- detected container details. MP3 version may
+  be `"2.2"`, `"2.3"`, or `"2.4"`; ID3v2.2 canonical frames are exposed through
+  their modern field/frame equivalents.
 
 Never modifies the file. Use it to inspect state before a `set` or `discogs`
 run; [validate](validate.md) is the same parse framed as a preflight check.

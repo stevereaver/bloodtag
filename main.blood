@@ -179,7 +179,9 @@ fn flac_raw(doc: FlacDoc) -> Vec<RawItem> {
 }
 
 fn version_str(major: u64) -> str {
-    if major == 3u64 { "2.3" } else { "2.4" }
+    if major == 2u64 { "2.2" }
+    else if major == 3u64 { "2.3" }
+    else { "2.4" }
 }
 
 /// Parses bytes already read from disk into a response for get/validate.
@@ -314,13 +316,23 @@ fn prepare_set(path: str, move p: Patch) -> Prep needs { std.sys.Fs } fails { Ap
         let c0: Canonical = c_mp3(doc)?
         let patched: Canonical = apply_patch(move c0, move p, pics)?
         let next: Canonical = derive_fields(patched)
+        let legacy_unsupported: Vec<str> = if doc.major == 2u64 { doc.unsupported.clone() } else { [] }
         let doc2: Mp3Doc = apply_patch_mp3(move doc, next)
+        let upgrade_warnings: Vec<str> = doc2.warnings.clone()
         let bytes: Vec<u8> = s_mp3(move doc2, next.clone())?
         let vok: bool = verify_bytes(format.clone(), bytes.clone(), next.clone())?
         if !vok {
             fail AppError { code: "verify_failed", message: "candidate metadata failed verification" }
         }
         let post: TagOk = inspect_bytes(path, bytes.clone(), "set")?
+        for i in 0..upgrade_warnings.len() {
+            post.warnings.push(upgrade_warnings[i].clone())
+        }
+        for i in 0..legacy_unsupported.len() {
+            if !post.unsupported.contains(legacy_unsupported[i].clone()) {
+                post.unsupported.push(legacy_unsupported[i].clone())
+            }
+        }
         Prep {
             bytes,
             format,

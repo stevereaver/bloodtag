@@ -58,6 +58,10 @@ with one per-file response per operation.
 
 - `fields` — canonical metadata; absent values are `null`.
 - `pictures` — metadata only; image bytes are never emitted in responses.
+- `version` -- for MP3 input, `"2.2"`, `"2.3"`, or `"2.4"`. Writes normalize
+  MP3 tags to ID3v2.4 UTF-8; on an ID3v2.2 upgrade, `unsupported` identifies
+  unrecognized three-character frames and `warnings` reports any such frames
+  dropped instead of being emitted corruptly.
 - `discogs` — present on `discogs` commands and batch items with
   `"discogs": true`; includes `release_id`, `title`, `artists`, `released`,
   `uri`, matched `track`/`track_position`, `filled`, `confidence`,

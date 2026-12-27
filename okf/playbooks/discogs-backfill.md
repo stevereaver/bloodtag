@@ -25,12 +25,17 @@ generate a personal access token) rather than guessing.
 # Matching
 
 - Search uses `album_artist`/`artist` plus `album` when present; otherwise
-  `artist` plus `track` (title).
+  `artist` plus `track` (title). Discovery cascades through a rate-gated
+  fallback ladder: structured base-title search (trailing mix/version suffix
+  removed only for the query), albumless 12-inch `release_title=<base title>`
+  search, then free-text `q=` searches with and without the mix. It stops when
+  a pass has a real tracklist match with non-low confidence.
 - `/database/search` hits are scored on artist alignment (exact normalized
-  match beats substring; unrelated artists are dropped when a known artist is
-  queried), then the top candidates (up to 5) are fetched and re-scored on
-  artist match, tracklist match, and audio-duration proximity. Earliest year
-  is only a tiebreak among verified matches.
+  match beats substring/token containment; unrelated artists are dropped when a
+  known artist is queried in a structured pass), then the top candidates (up to
+  5 per pass) are fetched and re-scored on artist match, tracklist match, and
+  audio-duration proximity. Earliest year is a tiebreak among verified matches;
+  tied score and year use the smaller `duration_diff_s`.
 - Track matching ignores punctuation (`"Damn It"` matches `"Damn' It"`),
   preserves mix/version descriptors (`(Fly Version)`, `(Club Mix)`), strips
   ` (N)` disambiguation suffixes from artist names, and uses the file's audio
@@ -42,7 +47,10 @@ generate a personal access token) rather than guessing.
   `confidence_level: "low"` fails with `code: "unsafe"` (exit 3).
 - `--acoustid` / `"acoustid": true` runs an fpcalc + AcoustID preflight that
   can pin or seed the Discogs match (`source: "acoustid+discogs"`) or fill
-  empty fields directly (`source: "acoustid"`). Requires `fpcalc` on PATH or
+  empty fields directly (`source: "acoustid"`). Non-compilation releasegroups
+  are preferred. If only a compilation is linked, its pin/album do not seed
+  Discogs, allowing the original single/album year to win; compilation metadata
+  remains a no-Discogs-hit fallback. Requires `fpcalc` on PATH or
   `--fpcalc`/`"fpcalc"`, and an API key via `--acoustid-key`,
   `ACOUSTID_API_KEY`, or `"acoustid": { "api_key": ... }`.
 - Release data maps to canonical fields: matched tracklist title → `title`
@@ -63,8 +71,9 @@ generate a personal access token) rather than guessing.
   items the explicit `patch` is applied after the lookup fill, so the patch
   wins on conflicts.
 - **Rate limit.** Calls are spaced ≥ `interval_ms` (default 1100 ms; Discogs
-  allows 60 req/min). Each file costs one search plus up to five release
-  fetches. Do not parallelize or shorten this for bulk runs.
+  allows 60 req/min). A successful file usually costs one search plus up to
+  five release fetches; fallback passes can add rate-gated searches/fetches.
+  Do not parallelize or shorten this for bulk runs.
 - **Verify the match.** Check `confidence_level`, `track`, and `candidates`
   in the `discogs` response object before trusting a bulk run; pin a better
   release with `discogs_release_id` when the top candidate is wrong.

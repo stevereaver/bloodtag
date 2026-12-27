@@ -16,11 +16,11 @@ sources:
 | File | Responsibility |
 | :---- | :---- |
 | [main.blood](../../main.blood) | CLI dispatch, JSON envelopes, safe-write pipeline, batch orchestration. |
-| [discogs.blood](../../discogs.blood) | Discogs API client, rate gate, candidate scoring/ranking, release matching, empty-field patch building. |
+| [discogs.blood](../../discogs.blood) | Discogs API client, rate gate, fallback search ladder, candidate scoring/ranking, release matching, empty-field patch building. |
 | [acoustid.blood](../../acoustid.blood) | fpcalc fingerprinting, AcoustID lookup, MusicBrainz → Discogs release resolution. |
 | [model.blood](../../model.blood) | Canonical fields, patch/manifest/response types, error codes. |
 | [bin.blood](../../bin.blood) | Endian/synchsafe/UTF-8/Latin-1 primitives. |
-| [mp3.blood](../../mp3.blood) | ID3v2 parse/write, ID3v1 sync. |
+| [mp3.blood](../../mp3.blood) | ID3v2.2/v2.3/v2.4 parse, ID3v2.4 write/upgrade, ID3v1 sync. |
 | [flac.blood](../../flac.blood) | FLAC block chain, Vorbis comments, picture blocks. |
 | [tags.blood](../../tags.blood) | Canonical mapping and patch application. |
 | [bloodtag_tests.blood](../../bloodtag_tests.blood) | Unit tests (`blood test --engine vm`). |

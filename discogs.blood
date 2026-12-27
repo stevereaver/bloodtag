@@ -293,6 +293,37 @@ fn base_part(t: str) -> str {
     out
 }
 
+/// Removes trailing parenthesized/bracketed mix or version descriptors for
+/// search queries. Unlike [[base_part]], descriptors inside the title are kept.
+fn strip_suffix_descriptors(s: str) -> str {
+    let cur: str = std.text.trim(s)
+    loop {
+        let n: u64 = cur.len
+        if n < 3u64 { return cur }
+        let close: u8 = cur.byte(n - 1u64)
+        let open: u8 = 0u8
+        if close == 41u8 {
+            open = 40u8
+        } else if close == 93u8 {
+            open = 91u8
+        } else {
+            return cur
+        }
+        let lp: u64 = 0u64
+        let found: bool = false
+        for i in 0u64..n - 1u64 {
+            if cur.byte(i) == open {
+                lp = i
+                found = true
+            }
+        }
+        if !found || lp == 0u64 { return cur }
+        let base: str = std.text.trim(cur[0u64..lp].clone())
+        if base.len == 0u64 { return cur }
+        cur = base
+    }
+}
+
 /// The text inside parenthesized/bracketed descriptors, e.g. "fly version".
 fn mix_part(t: str) -> str {
     let out: str = ""
@@ -797,14 +828,50 @@ pub fn opt_str(o: Option<str>) -> str {
     }
 }
 
+/// True when every non-empty whitespace token of `needle` appears in `hay`.
+/// This catches credit variants such as "Badman & N.D.X" versus
+/// "The Badman Presents N.D.X." without making them exact matches.
+fn artist_tokens_contained(hay: str, needle: str) -> bool {
+    if hay.len == 0u64 || needle.len == 0u64 { return false }
+    let hs: Vec<str> = hay.split(" ")
+    let ns: Vec<str> = needle.split(" ")
+    let any: bool = false
+    for n in ns {
+        if n.len == 0u64 { continue }
+        any = true
+        if !hs.contains(n.clone()) { return false }
+    }
+    any
+}
+
+fn artist_token_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    for tok in s.split(" ") {
+        if tok.len > 0u64 { count += 1u64 }
+    }
+    count
+}
+
 /// Artist match level between a wanted artist and one Discogs artist name:
-/// 3 exact, 2 substring/containment, 1 unknown side, 0 unrelated.
+/// 3 exact, 2 token containment, 1 unknown side, 0 unrelated. Token
+/// containment is deliberate: a short act such as "Fire" must not align with
+/// "Earth, Wind & Fire" merely because it is a substring.
 fn artist_level(want: str, got: str) -> u64 {
     let wn: str = norm_artist(want)
     let gn: str = norm_artist(got)
     if wn.len == 0u64 || gn.len == 0u64 { return 1u64 }
     if wn == gn { return 3u64 }
-    if gn.contains(wn) || wn.contains(gn) { return 2u64 }
+    if artist_tokens_contained(gn, wn) || artist_tokens_contained(wn, gn) {
+        // One generic word embedded in a much longer act name ("Fire" inside
+        // "Earth, Wind & Fire") is not enough evidence. Multi-token credits
+        // ("Badman & N.D.X" vs "The Badman Presents N.D.X.") and at least
+        // half-overlapping shorter credits are useful partial matches.
+        let wc: u64 = artist_token_count(wn)
+        let gc: u64 = artist_token_count(gn)
+        let small: u64 = if wc < gc { wc } else { gc }
+        let large: u64 = if wc > gc { wc } else { gc }
+        if small >= 2u64 || small * 2u64 >= large { return 2u64 }
+    }
     0u64
 }
 
@@ -926,42 +993,75 @@ fn eval_better(a: DgHitEval, b: DgHitEval) -> bool {
     a.score > b.score || (a.score == b.score && a.year < b.year)
 }
 
-/// Searches Discogs and returns up to `DG_CANDIDATE_LIMIT` release ids,
-/// best search-score first with earliest year as tiebreak. Hits whose artist
-/// cannot be aligned with a known query artist are dropped unless nothing
-/// else remains.
-fn dg_find_release(mut gate: RateGate, token: str, q: DgQuery) -> Vec<u64> needs { http.Client, std.sys.Clock } fails { AppError } {
+/// Concrete `/database/search` terms for one fallback pass. Exactly one of
+/// the structured fields or free-text `q` is normally populated.
+struct DgSearchTerms {
+    artist: str,
+    release_title: str,
+    track: str,
+    q: str,
+}
+
+fn structured_terms(artist: str, release_title: str, track: str) -> DgSearchTerms {
+    DgSearchTerms { artist: artist.clone(), release_title: release_title.clone(), track: track.clone(), q: "" }
+}
+
+fn q_terms(q: str) -> DgSearchTerms {
+    DgSearchTerms { artist: "", release_title: "", track: "", q: q.clone() }
+}
+
+fn push_text_part(mut out: str, part: str) {
+    if part.len == 0u64 { return }
+    if out.len > 0u64 { out.push(" ") }
+    out.push(part)
+}
+
+fn free_text_query(artist: str, title: str, mix: str) -> str {
+    let out: str = ""
+    push_text_part(mut out, artist)
+    push_text_part(mut out, title)
+    push_text_part(mut out, mix)
+    out
+}
+
+/// Searches Discogs for one set of terms and returns up to
+/// `DG_CANDIDATE_LIMIT` release ids, best search-score first with earliest
+/// year as tiebreak. Structured artist searches strictly drop unalignable
+/// artist hits; free-text fallback passes do not, because free-text results
+/// often omit or reorder artist credits.
+fn dg_search_release_ids(mut gate: RateGate, token: str, terms: DgSearchTerms, q: DgQuery) -> Vec<u64> needs { http.Client, std.sys.Clock } fails { AppError } {
     let path: str = "/database/search?type=release&per_page=25"
-    if q.artist.len > 0u64 {
+    if terms.q.len > 0u64 {
         path.push("&")
-        std.url.push_query(mut path, "artist", q.artist)
-    }
-    if q.album.len > 0u64 {
-        path.push("&")
-        std.url.push_query(mut path, "release_title", q.album)
-    } else if q.title.len > 0u64 {
-        path.push("&")
-        std.url.push_query(mut path, "track", q.title)
+        std.url.push_query(mut path, "q", terms.q)
+    } else {
+        if terms.artist.len > 0u64 {
+            path.push("&")
+            std.url.push_query(mut path, "artist", terms.artist)
+        }
+        if terms.release_title.len > 0u64 {
+            path.push("&")
+            std.url.push_query(mut path, "release_title", terms.release_title)
+        } else if terms.track.len > 0u64 {
+            path.push("&")
+            std.url.push_query(mut path, "track", terms.track)
+        }
     }
     let page: DgSearchPage = dg_get_json<DgSearchPage>(mut gate, token, path)?
     let evals: Vec<DgHitEval> = []
-    let strict: bool = q.artist.len > 0u64
-    for i in 0..2u64 {
-        evals.clear()
-        for j in 0..page.results.len() {
-            let h: DgSearchHit = page.results[j].clone()
-            match eval_search_hit(h, q) {
-                .Some(e) => {
-                    if strict && i == 0u64 {
-                        let (ha, _hr): (str, str) = split_hit_title(page.results[j].title.clone())
-                        if artist_level(q.artist, ha) == 0u64 { continue }
-                    }
-                    evals.push(e)
-                },
-                .None => (),
-            }
+    let strict: bool = terms.q.len == 0u64 && terms.artist.len > 0u64
+    for j in 0..page.results.len() {
+        let h: DgSearchHit = page.results[j].clone()
+        match eval_search_hit(h, q) {
+            .Some(e) => {
+                if strict {
+                    let (ha, _hr): (str, str) = split_hit_title(page.results[j].title.clone())
+                    if artist_level(q.artist, ha) == 0u64 { continue }
+                }
+                evals.push(e)
+            },
+            .None => (),
         }
-        if evals.len() > 0u64 || !strict { break }
     }
     let ids: Vec<u64> = []
     for _ in 0..DG_CANDIDATE_LIMIT {
@@ -982,6 +1082,79 @@ fn dg_find_release(mut gate: RateGate, token: str, q: DgQuery) -> Vec<u64> needs
         }
     }
     ids
+}
+
+/// Fetches and evaluates the releases found by one search pass.
+fn dg_evaluate_search(mut gate: RateGate, token: str, terms: DgSearchTerms, q: DgQuery, file_s: Option<f64>) -> Vec<DgCand> needs { http.Client, std.sys.Clock } fails { AppError } {
+    let ids: Vec<u64> = dg_search_release_ids(mut gate, token, terms, q)?
+    let out: Vec<DgCand> = []
+    for i in 0..ids.len() {
+        let rel: DgRelease = dg_get_release(mut gate, token, ids[i])?
+        out.push(eval_release(rel, q, file_s))
+    }
+    out
+}
+
+/// A pass succeeds only when a fetched release has a real tracklist match and
+/// at least medium confidence. This is the ladder's stopping condition.
+fn dg_pass_confident(cands: Vec<DgCand>) -> bool {
+    for i in 0..cands.len() {
+        if cands[i].hit.is_some() && confidence_level(cands[i].score) != "low" {
+            return true
+        }
+    }
+    false
+}
+
+fn append_cands(move dst: Vec<DgCand>, src: Vec<DgCand>) -> Vec<DgCand> {
+    for i in 0..src.len() {
+        dst.push(src[i].clone())
+    }
+    dst
+}
+
+/// Discogs candidate discovery ladder:
+/// 1. structured search using the base title (mix/version suffix removed),
+/// 2. for albumless files, a 12-inch-style `release_title` search, then
+/// 3. free-text `q` searches with and without the mix descriptor.
+///
+/// The full title is always retained in `q.title` for tracklist scoring; only
+/// the search terms are relaxed. Later passes run only while no pass has a
+/// confident real track match. If no pass succeeds, all fetched candidates are
+/// returned so the caller can still report/rank the best weak match.
+fn dg_discover_releases(mut gate: RateGate, token: str, q: DgQuery, file_s: Option<f64>) -> Vec<DgCand> needs { http.Client, std.sys.Clock } fails { AppError } {
+    let base: str = strip_suffix_descriptors(q.title)
+    if base.len == 0u64 { base = q.title.clone() }
+    let mix: str = std.text.trim(mix_part(q.title))
+    let all: Vec<DgCand> = []
+
+    let pass1: Vec<DgCand> = dg_evaluate_search(mut gate, token, structured_terms(q.artist, q.album, base), q, file_s)?
+    if dg_pass_confident(pass1) { return pass1 }
+    all = append_cands(move all, pass1)
+
+    if q.album.len == 0u64 && base.len > 0u64 {
+        let pass2: Vec<DgCand> = dg_evaluate_search(mut gate, token, structured_terms(q.artist, base, ""), q, file_s)?
+        if dg_pass_confident(pass2) { return pass2 }
+        all = append_cands(move all, pass2)
+    }
+
+    if base.len > 0u64 {
+        if mix.len > 0u64 {
+            let qmix: str = free_text_query(q.artist, base, mix)
+            if qmix.len > 0u64 {
+                let pass3mix: Vec<DgCand> = dg_evaluate_search(mut gate, token, q_terms(qmix), q, file_s)?
+                if dg_pass_confident(pass3mix) { return pass3mix }
+                all = append_cands(move all, pass3mix)
+            }
+        }
+        let qbase: str = free_text_query(q.artist, base, "")
+        if qbase.len > 0u64 {
+            let pass3base: Vec<DgCand> = dg_evaluate_search(mut gate, token, q_terms(qbase), q, file_s)?
+            if dg_pass_confident(pass3base) { return pass3base }
+            all = append_cands(move all, pass3base)
+        }
+    }
+    all
 }
 
 fn dg_get_release(mut gate: RateGate, token: str, id: u64) -> DgRelease needs { http.Client, std.sys.Clock } fails { AppError } {
@@ -1094,14 +1267,18 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
     match aid.clone() {
         .Some(a) => {
             if a.artist.len > 0u64 { artist = a.artist.clone() }
-            if a.album.len > 0u64 { album = a.album.clone() }
+            // Compilation album names are retained as metadata fallback, but
+            // must not steer the Discogs search toward the compilation.
+            if a.album.len > 0u64 && !a.album_is_compilation { album = a.album.clone() }
             if a.title.len > 0u64 { title = a.title.clone() }
             if match_title.len == 0u64 { match_title = a.title.clone() }
             if file_s.is_none() { file_s = .Some(a.duration_s) }
             if pin.is_none() {
                 match a.discogs_release_id {
                     .Some(id) => {
-                        pin = .Some(id)
+                        // Defensive invariant: compilation pins must not steer
+                        // the lookup even if a caller constructed AidInfo manually.
+                        if !a.album_is_compilation { pin = .Some(id) }
                         source = "acoustid+discogs"
                     },
                     .None => source = "acoustid+discogs",
@@ -1120,11 +1297,7 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
         let rel: DgRelease = dg_get_release(mut gate, token, id)?
         cands.push(eval_release(rel, query, file_s))
     } else {
-        let ids: Vec<u64> = dg_find_release(mut gate, token, query)?
-        for i in 0..ids.len() {
-            let rel: DgRelease = dg_get_release(mut gate, token, ids[i])?
-            cands.push(eval_release(rel, query, file_s))
-        }
+        cands = dg_discover_releases(mut gate, token, query, file_s)?
     }
     if cands.len() == 0u64 {
         // Discogs found nothing: fall back to AcoustID-verified metadata when available.
@@ -1148,7 +1321,8 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
             .None => fail AppError { code: "not_found", message: "no Discogs release matched the file's metadata" },
         }
     }
-    // Rank candidates: score descending, earliest year as tiebreak.
+    // Rank candidates: score descending, earliest year as tiebreak, then
+    // closest audio duration when the first two are tied.
     let order: Vec<u64> = []
     let used: Vec<bool> = []
     for i in 0..cands.len() { used.push(false) }
@@ -1160,7 +1334,13 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
                 .Some(b) => {
                     let cb = cands[b].clone()
                     let ci = cands[i].clone()
-                    if ci.score > cb.score || (ci.score == cb.score && ci.year < cb.year) { best = .Some(i) }
+                    let duration_close: bool = match (ci.duration_diff, cb.duration_diff) {
+                        (.Some(a), .Some(b)) => a < b,
+                        (.Some(_a), .None) => true,
+                        _ => false,
+                    }
+                    if ci.score > cb.score || (ci.score == cb.score && ci.year < cb.year)
+                        || (ci.score == cb.score && ci.year == cb.year && duration_close) { best = .Some(i) }
                 },
                 .None => best = .Some(i),
             }

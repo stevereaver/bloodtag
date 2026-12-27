@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: Audio formats and safety semantics
-description: How bloodtag reads and writes MP3 (ID3v2.3/v2.4, ID3v1) and FLAC (Vorbis comments, picture blocks), what it preserves byte-for-byte, what it rejects, and known limitations.
+description: How bloodtag reads and writes MP3 (ID3v2.2/v2.3/v2.4, ID3v1) and FLAC (Vorbis comments, picture blocks), what it preserves byte-for-byte, what it rejects, and known limitations.
 tags: [internals, formats, id3, flac, safety, limitations]
 generated: { by: devin/swe-2-flash, at: "2026-12-27T07:35:00Z" }
 sources:
@@ -17,11 +17,18 @@ sources:
 
 # MP3 (ID3)
 
-- Reads ID3v2.3 and ID3v2.4; output tags are normalized to **ID3v2.4 UTF-8**.
-- Audio bytes, the ID3v1 trailer, and unrecognized ID3 frames are preserved
-  byte-for-byte. ID3v1 is synchronized only when already present; it is never
-  created. ID3v1-only files are still editable — a new ID3v2.4 tag is
+- Reads ID3v2.2, ID3v2.3, and ID3v2.4; output tags are normalized to
+  **ID3v2.4 UTF-8**. Canonical v2.2 frames are mapped to their modern
+  equivalents (`TT2` to `TIT2`, `TYE` to year/date, `COM` to `COMM`,
+  `PIC` to `APIC`, and so on); `PIC` image formats such as `JPG`/`PNG`
+  become `image/jpeg`/`image/png`.
+- Audio bytes, the ID3v1 trailer, and unrecognized ID3v2.3/v2.4 frames are
+  preserved byte-for-byte. ID3v1 is synchronized only when already present; it
+  is never created. ID3v1-only files are still editable -- a new ID3v2.4 tag is
   prepended.
+- Unrecognized three-character ID3v2.2 frames cannot be represented in a v2.4
+  tag. They are reported in `unsupported` on read, dropped on upgrade rather
+  than emitted as corrupt three-byte frame IDs, and called out in `warnings`.
 
 # FLAC
 
@@ -42,9 +49,9 @@ creation; `--force` still validates syntax and fields.
 
 # Rejected rather than rewritten
 
-- ID3v2 extended headers
-- Unsynchronisation
-- Frame compression/encryption/grouping
+- ID3v2 extended headers (v2.3/v2.4)
+- Unsynchronisation (all supported major versions)
+- ID3v2.2 compression, and v2.3/v2.4 frame compression/encryption/grouping
 - Non-FLAC/non-MP3 inputs (`unsupported`, exit 3)
 
 # Limitations

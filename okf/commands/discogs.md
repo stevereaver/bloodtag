@@ -23,15 +23,30 @@ Settings → Developers → personal access token) rather than guessing.
 
 Searches the [Discogs API](https://www.discogs.com/developers) using
 `album_artist`/`artist` + `album` when present, else `artist` + `track`
-(title). `/database/search` hits are scored on artist alignment — an exact
-normalized artist match beats a substring (`"Fire"` will not pick an
-`"Earth, Wind & Fire"` release), and unrelated artists are dropped when a
-known artist is queried. The top candidates (up to 5) are fetched and
-re-scored on artist match, tracklist match (exact title + mix descriptor >
-base title > no match), and audio-duration proximity (file duration is read
-from the MP3/FLAC audio itself; Discogs `MM:SS` track durations are parsed).
-Earliest year is only a tiebreak among verified matches — a release that
-actually contains the track always beats an older `track: null` hit.
+(title). Candidate discovery uses a rate-gated fallback ladder aimed at
+vinyl/12-inch singles:
+
+1. Structured search with trailing mix/version parentheses or brackets stripped
+   from the search title (the full title, including the mix, is still used for
+   tracklist scoring).
+2. For albumless files, `release_title=<base title>` plus `artist` when known,
+   covering singles whose Discogs release title equals the track title.
+3. Free-text `q=<artist> <base title> <mix>` and then
+   `q=<artist> <base title>` searches.
+
+The ladder stops as soon as a pass yields a real tracklist match with non-low
+confidence. `/database/search` hits are scored on artist alignment � an exact
+normalized artist match beats token containment (an exact `"Fire"` credit
+outranks an `"Earth, Wind & Fire"` release, while credit variants such as
+`"Badman & N.D.X"` vs `"The Badman Presents N.D.X."` can still align), and
+unrelated artists are dropped when a known artist is queried in a structured
+pass. The top candidates (up to 5 per pass) are fetched and re-scored on artist
+match, tracklist match (exact title + mix descriptor > base title > no match),
+and audio-duration proximity (file duration is read from the MP3/FLAC audio
+itself; Discogs `MM:SS` track durations are parsed). Earliest year is a
+tiebreak among verified matches; when score and year tie, the smaller
+`duration_diff_s` wins � a release that actually contains the track always
+beats an older `track: null` hit.
 
 Track matching is punctuation-insensitive (`"Damn It"` matches `"Damn' It"`),
 preserves mix/version descriptors (`(Fly Version)`, `(Club Mix)`), and
@@ -68,19 +83,24 @@ and warnings for inspection.
 `--acoustid` runs an optional audio-fingerprint preflight before the Discogs
 match: `fpcalc -json FILE` (Chromaprint; install it or pass `--fpcalc PATH`),
 then `api.acoustid.org/v2/lookup` (≤3 req/s), picking the best recording
-above `--min-score` (default 0.80). A confident hit can pin the Discogs
-release through the MusicBrainz release's `url-rels`, or seed the search
-with verified artist/title/album/duration (`source: "acoustid+discogs"`).
-With no Discogs match at all, empty fields may be filled from AcoustID
-metadata (`source: "acoustid"`). No confident AcoustID hit falls back to
-the plain text search with a warning. The API key comes from
+above `--min-score` (default 0.80). A confident hit prefers a non-compilation
+releasegroup, can pin the Discogs release through the MusicBrainz release's
+`url-rels`, or seeds the search with verified artist/title/album/duration
+(`source: "acoustid+discogs"`). If the only releasegroup is a compilation,
+bloodtag skips that compilation pin and leaves the album out of the Discogs
+seed so the original single/album pressing (and year) can be found; the
+compilation metadata is retained only as a fallback when Discogs finds
+nothing. With no Discogs match at all, empty fields may be filled from
+AcoustID metadata (`source: "acoustid"`). No confident AcoustID hit falls
+back to the plain text search with a warning. The API key comes from
 `--acoustid-key`, `ACOUSTID_API_KEY`, or `"acoustid": { "api_key": ... }` in
 a batch manifest.
 
 # Rate limit
 
 API calls are spaced at least `interval_ms` apart (default 1100 ms, under
-Discogs' 60 req/min). Each file costs one search plus up to five release
-fetches. Do not parallelize or shorten the interval for bulk runs — batch
+Discogs' 60 req/min). A successful file usually costs one search plus up to
+five release fetches; fallback passes can add rate-gated searches and release
+fetches. Do not parallelize or shorten the interval for bulk runs -- batch
 items with `"discogs": true` are the supported bulk path. See
 [Discogs backfill](../playbooks/discogs-backfill.md).
