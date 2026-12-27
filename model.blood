@@ -94,6 +94,10 @@ pub struct BatchItem {
     pub patch: Patch,
     /// When true, empty fields are first filled from a Discogs lookup.
     pub discogs: Option<bool> = .None,
+    /// Pins the Discogs lookup to this release id, skipping `/database/search`.
+    pub discogs_release_id: Option<u64> = .None,
+    /// When true, runs the optional AcoustID/fpcalc preflight before Discogs matching.
+    pub acoustid: Option<bool> = .None,
 }
 
 /// Discogs settings for a batch manifest.
@@ -106,6 +110,18 @@ pub struct DiscogsOpts {
     pub interval_ms: Option<u64> = .None,
 }
 
+/// AcoustID preflight settings for a batch manifest or the `discogs` command.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct AcoustIdOpts {
+    /// AcoustID API key (falls back to ACOUSTID_API_KEY env var).
+    pub api_key: Option<str> = .None,
+    /// Path to the `fpcalc` binary (default: `fpcalc` on PATH).
+    pub fpcalc: Option<str> = .None,
+    /// Minimum AcoustID score for a confident match (default 0.80).
+    pub min_score: Option<f64> = .None,
+}
+
 /// A batch manifest: `{ "operations": [ { "file": "...", "patch": { ... } } ] }`.
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
@@ -115,6 +131,7 @@ pub struct BatchManifest {
     pub force: Option<bool> = .None,
     pub no_backup: Option<bool> = .None,
     pub discogs: Option<DiscogsOpts> = .None,
+    pub acoustid: Option<AcoustIdOpts> = .None,
 }
 
 /// Scalar canonical fields for JSON responses (pictures are reported separately).
@@ -155,6 +172,20 @@ pub struct RawItem {
     pub size: u64,
 }
 
+/// One ranked Discogs release candidate considered during a lookup.
+@derive(std.Json)
+pub struct DiscogsCandidate {
+    pub release_id: u64,
+    pub title: str,
+    pub artists: str,
+    pub released: str,
+    pub uri: str,
+    pub track: Option<str> = .None,
+    pub track_position: Option<str> = .None,
+    pub duration_diff_s: Option<f64> = .None,
+    pub score: f64,
+}
+
 /// The Discogs release a `discogs` lookup matched, for JSON responses.
 @derive(std.Json)
 pub struct DiscogsMatch {
@@ -166,6 +197,14 @@ pub struct DiscogsMatch {
     pub track: Option<str> = .None,
     pub track_position: Option<str> = .None,
     pub filled: Vec<str> = [],
+    /// Match confidence on a 0..100 scale.
+    pub confidence: f64 = 0.0,
+    /// "high", "medium", or "low".
+    pub confidence_level: str = "low",
+    /// Top ranked candidates considered, best first.
+    pub candidates: Vec<DiscogsCandidate> = [],
+    /// Where the match came from: "discogs", "acoustid+discogs", "acoustid", or "pinned".
+    pub source: str = "discogs",
 }
 
 /// Successful command response envelope.

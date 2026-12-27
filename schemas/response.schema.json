@@ -68,7 +68,27 @@
         "uri": { "type": "string" },
         "track": { "type": ["string", "null"] },
         "track_position": { "type": ["string", "null"] },
-        "filled": { "type": "array", "items": { "type": "string" } }
+        "filled": { "type": "array", "items": { "type": "string" } },
+        "confidence": { "type": "number" },
+        "confidence_level": { "type": "string", "enum": ["high", "medium", "low"] },
+        "source": { "type": "string", "enum": ["discogs", "acoustid+discogs", "acoustid", "pinned"] },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "release_id": { "type": "integer" },
+              "title": { "type": "string" },
+              "artists": { "type": "string" },
+              "released": { "type": "string" },
+              "uri": { "type": "string" },
+              "track": { "type": ["string", "null"] },
+              "track_position": { "type": ["string", "null"] },
+              "duration_diff_s": { "type": ["number", "null"] },
+              "score": { "type": "number" }
+            }
+          }
+        }
       }
     },
     "results": { "type": "array" },

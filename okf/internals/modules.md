@@ -16,7 +16,8 @@ sources:
 | File | Responsibility |
 | :---- | :---- |
 | [main.blood](../../main.blood) | CLI dispatch, JSON envelopes, safe-write pipeline, batch orchestration. |
-| [discogs.blood](../../discogs.blood) | Discogs API client, rate gate, release matching, empty-field patch building. |
+| [discogs.blood](../../discogs.blood) | Discogs API client, rate gate, candidate scoring/ranking, release matching, empty-field patch building. |
+| [acoustid.blood](../../acoustid.blood) | fpcalc fingerprinting, AcoustID lookup, MusicBrainz → Discogs release resolution. |
 | [model.blood](../../model.blood) | Canonical fields, patch/manifest/response types, error codes. |
 | [bin.blood](../../bin.blood) | Endian/synchsafe/UTF-8/Latin-1 primitives. |
 | [mp3.blood](../../mp3.blood) | ID3v2 parse/write, ID3v1 sync. |
@@ -27,5 +28,5 @@ sources:
 
 The package manifest is [package.blood](../../package.blood): name `bloodtag`,
 version `0.1.0`, entry `bloodtag.main`, with one dependency on the `http`
-package (used by the Discogs client) and grants for clock/fs/net/process/
+package (used by the Discogs and AcoustID clients) and grants for clock/fs/net/process/
 random/scheduler capabilities.

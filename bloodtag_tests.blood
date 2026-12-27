@@ -244,9 +244,9 @@ test "norm_track lowercases and collapses spaces" {
 
 test "match_release_track finds track in flat tracklist" {
     let rel: DgRelease = dg_release_fixture()
-    let hit: Option<DgTrackHit> = match_release_track(rel, "Welcome to the Machine")
+    let hit: Option<DgTrackHit> = match_release_track(rel, "Welcome to the Machine", .None)
     assert hit.is_some()
-    let h: DgTrackHit = hit.unwrap_or(DgTrackHit { number: 0u64, total: 0u64, disc: 0u64, disc_total: 0u64, title: "", position: "" })
+    let h: DgTrackHit = hit.unwrap_or(DgTrackHit { number: 0u64, total: 0u64, disc: 0u64, disc_total: 0u64, title: "", position: "", score: 0u64, duration_s: .None })
     assert h.number == 2u64
     assert h.total == 2u64
     assert h.disc == 1u64
@@ -264,9 +264,9 @@ test "match_release_track assigns discs from positions and formats" {
     flat.push(dg_track("2-1", "Three"))
     flat.push(dg_track("2-2", "Four"))
     rel.tracklist = flat
-    let hit: Option<DgTrackHit> = match_release_track(rel, "four")
+    let hit: Option<DgTrackHit> = match_release_track(rel, "four", .None)
     assert hit.is_some()
-    let h: DgTrackHit = hit.unwrap_or(DgTrackHit { number: 0u64, total: 0u64, disc: 0u64, disc_total: 0u64, title: "", position: "" })
+    let h: DgTrackHit = hit.unwrap_or(DgTrackHit { number: 0u64, total: 0u64, disc: 0u64, disc_total: 0u64, title: "", position: "", score: 0u64, duration_s: .None })
     assert h.number == 2u64
     assert h.total == 2u64
     assert h.disc == 2u64
@@ -283,6 +283,8 @@ test "dg_build_patch fills only empty fields" {
         disc_total: 1u64,
         title: "Welcome to the Machine".clone(),
         position: "A2".clone(),
+        score: 4u64,
+        duration_s: .None,
     })
     let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, hit)
     assert p.artist == .Some("Pink Floyd")
@@ -346,17 +348,170 @@ test "merge_patches prefers explicit patch fields" {
     assert clears.contains("genre")
 }
 
-test "dg_lookup picks earliest release and fills patch" {
+test "dg_lookup ranks release containing the track over an older miss" {
     provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
-        http.ClientStubCtrl.on_get("/database/search", 200, "{\"results\":[{\"id\":42,\"type\":\"release\",\"title\":\"Later\",\"year\":\"1999\"},{\"id\":7,\"type\":\"release\",\"title\":\"Earlier\",\"year\":\"1975\"}]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&track=Welcome+to+the+Machine" }, 200, "{\"results\":[{\"id\":42,\"type\":\"release\",\"title\":\"Later\",\"year\":\"1999\"},{\"id\":7,\"type\":\"release\",\"title\":\"Earlier\",\"year\":\"1975\"}]}")
+        http.ClientStubCtrl.on_get("/releases/42", 200, "{\"id\":42,\"title\":\"Later\",\"artists\":[{\"name\":\"Someone Else\"}],\"released\":\"1999-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Unrelated Song\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"CD\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/42\"}")
         http.ClientStubCtrl.on_get("/releases/7", 200, "{\"id\":7,\"title\":\"Wish You Were Here\",\"artists\":[{\"name\":\"Pink Floyd\"}],\"released\":\"1975-09-12\",\"genres\":[\"Rock\"],\"styles\":[\"Progressive Rock\"],\"tracklist\":[{\"position\":\"A1\",\"title\":\"Shine On You Crazy Diamond\",\"type_\":\"track\"},{\"position\":\"A2\",\"title\":\"Welcome to the Machine\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"CD\",\"qty\":\"1\"}],\"labels\":[{\"catno\":\"EMA 767\"}],\"uri\":\"https://www.discogs.com/release/7\"}")
         let c: Canonical = std.Default.default()
         c.title = .Some("Welcome to the Machine")
         let gate: RateGate = rate_gate_new(0u64)
-        let lookup: DgLookup = dg_lookup(mut gate, "token", c)?
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
         assert lookup.release.id == 7u64
         assert lookup.release.title == "Wish You Were Here"
+        assert lookup.hit.is_some()
         assert lookup.patch.album == .Some("Wish You Were Here")
         assert lookup.patch.artist == .Some("Pink Floyd")
+        assert lookup.candidates.len() == 2u64
+        assert lookup.confidence_level != "low"
     }
+}
+
+test "norm_track ignores apostrophes and punctuation" {
+    assert norm_track("Damn' It") == "damn it"
+    assert norm_track("Damn It") == "damn it"
+    assert norm_track("Get On Up (Fly Version)") == "get on up fly version"
+    assert norm_track("Song - Remaster") == "song remaster"
+}
+
+test "track_score prefers matching mix descriptor" {
+    assert track_score("Get On Up (Fly Version)", "Get On Up (Fly Version)") == 4u64
+    assert track_score("Get On Up (Fly Version)", "Get On Up (Club Version)") == 2u64
+    assert track_score("Get On Up (Fly Version)", "Get On Up") == 1u64
+    assert track_score("Get On Up", "Get On Up (Club Version)") == 2u64
+    assert track_score("Fire", "You Got Fire") == 1u64
+    assert track_score("Fire", "Earth, Wind & Fire") == 1u64
+}
+
+test "artist_names strips Discogs disambiguation suffixes" {
+    let rel: DgRelease = dg_release_fixture()
+    let artists: Vec<DgArtist> = []
+    artists.push(DgArtist { name: "Chapter One (4)" })
+    artists.push(DgArtist { name: "Out Of Order (6)" })
+    rel.artists = artists
+    assert artist_names(rel) == "Chapter One, Out Of Order"
+}
+
+test "match_release_track prefers mix match then duration" {
+    let rel: DgRelease = dg_release_fixture()
+    let tracks: Vec<DgTrack> = []
+    tracks.push(DgTrack { position: "1".clone(), title: "Get On Up (Club Version)".clone(), kind: "track".clone(), duration: "6:00".clone() })
+    tracks.push(DgTrack { position: "2".clone(), title: "Get On Up (Fly Version)".clone(), kind: "track".clone(), duration: "4:00".clone() })
+    rel.tracklist = tracks
+    let hit1: Option<DgTrackHit> = match_release_track(rel, "Get On Up (Fly Version)", .None)
+    assert hit1.is_some()
+    let h1: DgTrackHit = hit1.unwrap_or(DgTrackHit { number: 0u64, total: 0u64, disc: 0u64, disc_total: 0u64, title: "", position: "", score: 0u64, duration_s: .None })
+    assert h1.title == "Get On Up (Fly Version)"
+    // Same title twice: duration proximity breaks the tie.
+    let rel2: DgRelease = dg_release_fixture()
+    let tracks2: Vec<DgTrack> = []
+    tracks2.push(DgTrack { position: "1".clone(), title: "Song".clone(), kind: "track".clone(), duration: "3:00".clone() })
+    tracks2.push(DgTrack { position: "2".clone(), title: "Song".clone(), kind: "track".clone(), duration: "3:30".clone() })
+    rel2.tracklist = tracks2
+    let hit2: Option<DgTrackHit> = match_release_track(rel2, "Song", .Some(210.0))
+    assert hit2.is_some()
+    let h2: DgTrackHit = hit2.unwrap_or(DgTrackHit { number: 0u64, total: 0u64, disc: 0u64, disc_total: 0u64, title: "", position: "", score: 0u64, duration_s: .None })
+    assert h2.position == "2"
+    assert h2.duration_s == .Some(210u64)
+}
+
+fn dg_empty_patch() -> Patch {
+    Patch {
+        title: .None, artist: .None, album: .None, album_artist: .None,
+        composer: .None, comment: .None, genre: .None, track_number: .None, track_total: .None,
+        disc_number: .None, disc_total: .None, date: .None, year: .None, lyrics: .None,
+        pictures: .None, clear: .None,
+    }
+}
+
+test "discogs_unsafe flags missing track and low confidence" {
+    let l: DgLookup = DgLookup {
+        release: dg_release_empty(),
+        hit: .None,
+        patch: dg_empty_patch(),
+        filled: [],
+        confidence: 10.0,
+        confidence_level: "low",
+        candidates: [],
+        source: "discogs",
+        warnings: [],
+    }
+    assert discogs_unsafe(l, "Some Title")
+    assert discogs_unsafe(l, "")
+    let l2: DgLookup = DgLookup {
+        release: dg_release_empty(),
+        hit: .Some(DgTrackHit { number: 1u64, total: 1u64, disc: 1u64, disc_total: 1u64, title: "T".clone(), position: "1".clone(), score: 4u64, duration_s: .None }),
+        patch: dg_empty_patch(),
+        filled: [],
+        confidence: 80.0,
+        confidence_level: "high",
+        candidates: [],
+        source: "discogs",
+        warnings: [],
+    }
+    assert !discogs_unsafe(l2, "Some Title")
+}
+
+test "dg_lookup release_id fetches release directly without search" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/releases/99", 200, "{\"id\":99,\"title\":\"Pinned Album\",\"artists\":[{\"name\":\"Pinned Artist\"}],\"released\":\"2001-05-05\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Welcome to the Machine\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"CD\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/99\"}")
+        let c: Canonical = std.Default.default()
+        c.title = .Some("Welcome to the Machine")
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .Some(99u64), aid: .None }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 99u64
+        assert lookup.source == "pinned"
+        assert lookup.hit.is_some()
+        assert lookup.patch.album == .Some("Pinned Album")
+    }
+}
+
+test "dg_lookup prefers exact artist over substring older release" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Fire&track=You+Got+Fire" }, 200, "{\"results\":[{\"id\":1,\"type\":\"release\",\"title\":\"Earth, Wind & Fire - Earth, Wind & Fire\",\"year\":\"1980\"},{\"id\":2,\"type\":\"release\",\"title\":\"Fire - You Got Fire\",\"year\":\"2010\"}]}")
+        http.ClientStubCtrl.on_get("/releases/1", 200, "{\"id\":1,\"title\":\"Earth, Wind & Fire\",\"artists\":[{\"name\":\"Earth, Wind & Fire\"}],\"released\":\"1980-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"September\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/1\"}")
+        http.ClientStubCtrl.on_get("/releases/2", 200, "{\"id\":2,\"title\":\"You Got Fire\",\"artists\":[{\"name\":\"Fire\"}],\"released\":\"2010-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"You Got Fire\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Digital\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/2\"}")
+        let c: Canonical = std.Default.default()
+        c.artist = .Some("Fire")
+        c.title = .Some("You Got Fire")
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 2u64
+        assert lookup.hit.is_some()
+    }
+}
+
+test "aid_select_json picks best recording above min_score" {
+    let body: str = "{\"status\":\"ok\",\"results\":[{\"score\":0.5,\"recordings\":[{\"id\":\"r1\",\"title\":\"Weak\",\"artists\":[{\"name\":\"A\"}]}]},{\"score\":0.9,\"recordings\":[{\"id\":\"r2\",\"title\":\"Song\",\"artists\":[{\"name\":\"Artist\"}],\"releases\":[{\"id\":\"mb1\",\"title\":\"Album\",\"date\":\"2020\"}]}]}]}"
+    let (pick, best): (Option<AidPick>, f64) = aid_select_json(body, 0.8, 200.0)
+    assert best == 0.9
+    match pick {
+        .Some(p) => {
+            assert p.title == "Song"
+            assert p.artist == "Artist"
+            assert p.album == "Album"
+            assert p.mb_release_id == "mb1"
+        },
+        .None => assert false,
+    }
+}
+
+test "aid_select_json filters below min_score and handles bad json" {
+    let body: str = "{\"status\":\"ok\",\"results\":[{\"score\":0.5,\"recordings\":[{\"id\":\"r1\",\"title\":\"Weak\",\"artists\":[{\"name\":\"A\"}]}]}]}"
+    let (pick, best): (Option<AidPick>, f64) = aid_select_json(body, 0.8, 200.0)
+    assert best == 0.5
+    assert pick.is_none()
+    let (pick2, best2): (Option<AidPick>, f64) = aid_select_json("not json", 0.8, 200.0)
+    assert best2 == 0.0
+    assert pick2.is_none()
+}
+
+test "mb_discogs_id extracts release id from url-rels" {
+    let body: str = "{\"relations\":[{\"type\":\"discogs\",\"url\":{\"resource\":\"https://www.discogs.com/release/12345\"}},{\"type\":\"other\",\"url\":{\"resource\":\"https://example.com\"}}]}"
+    assert mb_discogs_id(body) == .Some(12345u64)
+    assert mb_discogs_id("{}") == .None
+    assert mb_discogs_id("not json") == .None
 }

@@ -22,12 +22,14 @@ sources:
 {
   "operations": [
     { "file": "a.mp3", "patch": { "title": "A" } },
-    { "file": "b.flac", "patch": {}, "discogs": true }
+    { "file": "b.flac", "patch": {}, "discogs": true,
+      "discogs_release_id": 12345, "acoustid": true }
   ],
   "dry_run": false,
   "force": false,
   "no_backup": false,
-  "discogs": { "token": "...", "interval_ms": 1100 }
+  "discogs": { "token": "...", "interval_ms": 1100 },
+  "acoustid": { "api_key": "...", "fpcalc": "fpcalc", "min_score": 0.8 }
 }
 ```
 
@@ -36,11 +38,21 @@ sources:
 - `operations` — required, non-empty array. Each item requires `file` and
   `patch` (a [patch object](patch-object.md)); `discogs: true` runs a Discogs
   lookup for that file during the validation phase.
+- `discogs_release_id` — optional per-item Discogs release pin; skips the
+  search and fetches `/releases/{id}` directly.
+- `acoustid` — optional per-item boolean; runs the AcoustID/fpcalc preflight
+  before matching (only meaningful with `discogs: true`).
 - `dry_run`, `force`, `no_backup` — manifest-level write flags, same meaning
   as the `set` flags.
 - `discogs.token` — optional when `DISCOGS_TOKEN` is set in the environment.
 - `discogs.interval_ms` — overrides the default 1100 ms minimum spacing
   between Discogs API calls.
+- `acoustid.api_key` — optional when `ACOUSTID_API_KEY` is set in the
+  environment.
+- `acoustid.fpcalc` — path to the `fpcalc` binary (default: `fpcalc` on
+  PATH).
+- `acoustid.min_score` — minimum AcoustID recording score for a confident
+  match (default 0.80).
 
 # Ordering guarantee
 

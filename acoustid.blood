@@ -1,0 +1,360 @@
+namespace bloodtag
+
+const AID_BASE: str = "https://api.acoustid.org/v2/lookup"
+const MB_BASE: str = "https://musicbrainz.org/ws/2"
+const AID_CLIENT: str = "bloodtag/0.1.0"
+/// AcoustID allows a generous rate; 334 ms between calls stays under 3 req/s.
+pub const AID_INTERVAL_MS: u64 = 334u64
+/// MusicBrainz asks for at most 1 request/second.
+pub const MB_INTERVAL_MS: u64 = 1000u64
+pub const AID_DEFAULT_MIN_SCORE: f64 = 0.80
+const FPCALC_TIMEOUT_NS: u64 = 60000000000u64
+
+/// A confident AcoustID match: verified metadata plus an optional Discogs pin
+/// resolved through the MusicBrainz release's URL relations.
+pub struct AidInfo {
+    pub artist: str,
+    pub title: str,
+    pub album: str,
+    pub date: str,
+    pub duration_s: f64,
+    pub score: f64,
+    pub discogs_release_id: Option<u64>,
+}
+
+/// Outcome of an AcoustID preflight: the confident hit (if any) and the best
+/// score seen, so callers can warn precisely when nothing cleared `min_score`.
+pub struct AidReport {
+    pub hit: Option<AidInfo>,
+    pub best_score: f64,
+}
+
+fn aid_error(move msg: str) fails { AppError } {
+    fail AppError { code: "acoustid_error", message: msg }
+}
+
+@derive(std.Json)
+struct FpcalcJson {
+    duration: f64 = 0.0,
+    fingerprint: str = "",
+}
+
+@derive(std.Json)
+struct AidArtistIn {
+    name: str = "",
+}
+
+@derive(std.Json)
+struct AidReleaseIn {
+    id: str = "",
+    title: str = "",
+    date: str = "",
+}
+
+@derive(std.Json)
+struct AidRecordingIn {
+    id: str = "",
+    title: str = "",
+    artists: Vec<AidArtistIn> = [],
+    releases: Vec<AidReleaseIn> = [],
+}
+
+@derive(std.Json)
+struct AidResultIn {
+    score: f64 = 0.0,
+    recordings: Vec<AidRecordingIn> = [],
+}
+
+@derive(std.Json)
+struct AidResponseIn {
+    status: str = "",
+    results: Vec<AidResultIn> = [],
+}
+
+@derive(std.Json)
+struct MbUrlIn {
+    resource: str = "",
+}
+
+@derive(std.Json)
+struct MbRelIn {
+    @std.Json(rename: "type") kind: str = "",
+    url: Option<MbUrlIn> = .None,
+}
+
+@derive(std.Json)
+struct MbReleaseIn {
+    relations: Vec<MbRelIn> = [],
+}
+
+/// Parses `fpcalc -json` output into duration seconds and fingerprint.
+pub fn aid_parse_fpcalc(text: str) -> Option<FpcalcJson> {
+    try {
+        .Some(std.json.decode<FpcalcJson>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn aid_join_names(items: Vec<AidArtistIn>) -> str {
+    let out: str = ""
+    let first: bool = true
+    for a in items {
+        if a.name.len == 0u64 { continue }
+        if !first { out.push(", ") }
+        out.push(a.name)
+        first = false
+    }
+    out
+}
+
+/// An AcoustID recording chosen from a lookup response, before the
+/// MusicBrainz -> Discogs resolution step.
+pub struct AidPick {
+    pub artist: str,
+    pub title: str,
+    pub album: str,
+    pub date: str,
+    pub duration_s: f64,
+    pub score: f64,
+    pub mb_release_id: str,
+}
+
+/// Picks the best recording from decoded AcoustID results at or above
+/// `min_score`. Also returns the best score seen for diagnostics.
+pub fn aid_select(resp: AidResponseIn, min_score: f64, duration_s: f64) -> (Option<AidPick>, f64) {
+    let best_score: f64 = 0.0
+    for i in 0..resp.results.len() {
+        let s: f64 = resp.results[i].score
+        if s > best_score { best_score = s }
+    }
+    if best_score < min_score { return (.None, best_score) }
+    let pick: Option<AidPick> = .None
+    for i in 0..resp.results.len() {
+        if resp.results[i].score < min_score { continue }
+        for j in 0..resp.results[i].recordings.len() {
+            let r = resp.results[i].recordings[j].clone()
+            if r.title.len == 0u64 && r.artists.len() == 0u64 { continue }
+            let album: str = ""
+            let date: str = ""
+            let mbid: str = ""
+            if r.releases.len() > 0u64 {
+                album = r.releases[0].title.clone()
+                date = r.releases[0].date.clone()
+                mbid = r.releases[0].id.clone()
+            }
+            pick = .Some(AidPick {
+                artist: aid_join_names(r.artists),
+                title: r.title,
+                album,
+                date,
+                duration_s,
+                score: resp.results[i].score,
+                mb_release_id: mbid,
+            })
+            break
+        }
+        if pick.is_some() { break }
+    }
+    (pick, best_score)
+}
+
+/// Decodes an AcoustID lookup response body and selects the best recording.
+pub fn aid_select_json(text: str, min_score: f64, duration_s: f64) -> (Option<AidPick>, f64) {
+    let resp: AidResponseIn = try { std.json.decode<AidResponseIn>(text)? } catch {
+        std.json.Bad { .. } => return (.None, 0.0),
+    }
+    aid_select(resp, min_score, duration_s)
+}
+
+/// `std.text.find` as an Option: `.None` when the needle is absent.
+fn find_or_none(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(std.text.find(s, needle)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+/// Finds the first `/release/` or `/releases/` marker and parses the digits after it.
+fn discogs_id_in_url(url: str) -> Option<u64> {
+    let rel_i: u64 = 0u64
+    let marker_len: u64 = 0u64
+    match find_or_none(url, "/release/") {
+        .Some(i) => {
+            rel_i = i
+            marker_len = 9u64
+        },
+        .None => {
+            match find_or_none(url, "/releases/") {
+                .Some(i) => {
+                    rel_i = i
+                    marker_len = 10u64
+                },
+                .None => return .None,
+            }
+        },
+    }
+    let start: u64 = rel_i + marker_len
+    let v: u64 = 0u64
+    let started: bool = false
+    for i in start..url.len() {
+        let b: u8 = url.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            v = v * 10u64 + (b.to_u64() - 48u64)
+            started = true
+        } else if started {
+            break
+        }
+    }
+    if started { .Some(v) } else { .None }
+}
+
+/// Scans MusicBrainz `url-rels` relations for a Discogs release URL.
+fn mb_discogs_id_in(rel: MbReleaseIn) -> Option<u64> {
+    for i in 0..rel.relations.len() {
+        let r = rel.relations[i].clone()
+        if r.kind != "discogs" { continue }
+        match r.url {
+            .Some(u) => {
+                match discogs_id_in_url(u.resource) {
+                    .Some(id) => return .Some(id),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+/// Extracts a Discogs release id from a MusicBrainz release JSON body's
+/// `url-rels` relations (relation type `discogs`).
+pub fn mb_discogs_id(text: str) -> Option<u64> {
+    let rel: MbReleaseIn = try { std.json.decode<MbReleaseIn>(text)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    mb_discogs_id_in(rel)
+}
+
+fn aid_get(mut gate: RateGate, url: str, ua: str) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { AppError } {
+    rate_wait(mut gate)
+    let req0: http.ClientRequest = http.ClientRequest.get(url)
+    let req: http.ClientRequest = try { req0.with_header("User-Agent", ua)? } catch {
+        _ => fail AppError { code: "bad_request", message: "invalid header" },
+    }
+    try {
+        http.Client.execute(req)?
+    } catch {
+        _ => fail AppError { code: "acoustid_error", message: "metadata lookup request failed (network or TLS error)" },
+    }
+}
+
+fn aid_get_json<T: std.Json>(mut gate: RateGate, path: str, ua: str) -> T needs { http.Client, std.sys.Clock } fails { AppError } {
+    let resp: http.ClientResponse = aid_get(mut gate, path, ua)?
+    if !resp.is_ok() {
+        let msg: str = "metadata lookup returned HTTP "
+        std.text.push_u64(mut msg, resp.status.to_u64())
+        fail AppError { code: "acoustid_error", message: msg }
+    }
+    try {
+        resp.json<T>()?
+    } catch {
+        _ => fail AppError { code: "acoustid_error", message: "metadata lookup returned invalid JSON" },
+    }
+}
+
+/// Runs `fpcalc -json <file>` and returns (duration seconds, fingerprint).
+fn run_fpcalc(fpcalc: str, file: str) -> (f64, str) needs { std.sys.Process } fails { AppError } {
+    let cmd: std.sys.Command = std.sys.command(fpcalc)
+    std.sys.arg(mut cmd, "-json")
+    std.sys.arg(mut cmd, file)
+    std.sys.timeout(mut cmd, FPCALC_TIMEOUT_NS)
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail AppError { code: "io_error", message: "cannot run fpcalc" },
+    }
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail AppError { code: "io_error", message: "fpcalc failed on the input file" }
+    }
+    let parsed: Option<FpcalcJson> = aid_parse_fpcalc(out.stdout)
+    match parsed {
+        .Some(j) => {
+            if j.fingerprint.len == 0u64 || j.duration <= 0.0 {
+                fail AppError { code: "bad_request", message: "fpcalc produced no usable fingerprint or duration" }
+            }
+            (j.duration, j.fingerprint)
+        },
+        .None => fail AppError { code: "io_error", message: "fpcalc produced invalid JSON" },
+    }
+}
+
+/// Resolves the fpcalc binary: an explicit path is used as-is; the default
+/// bare name `fpcalc` is looked up on PATH (requires the .exe on Windows).
+fn resolve_fpcalc(fpcalc: str) -> str needs { std.sys.Fs, std.sys.Env } fails { AppError } {
+    if fpcalc == "fpcalc" {
+        match std.sys.which(fpcalc, std.sys.WhichMode.BinaryOnly) {
+            .Some(p) => return p,
+            .None => fail AppError { code: "bad_request", message: "fpcalc not found on PATH; install Chromaprint fpcalc or pass --fpcalc <PATH>" },
+        }
+    }
+    fpcalc.clone()
+}
+
+/// Full AcoustID preflight: fpcalc fingerprint, AcoustID lookup, and an
+/// optional MusicBrainz -> Discogs release pin. `agate`/`mgate` are shared
+/// rate gates so batch runs stay under each service's limit.
+pub fn aid_lookup(
+    file: str,
+    api_key: str,
+    fpcalc: str,
+    min_score: f64,
+    mut agate: RateGate,
+    mut mgate: RateGate,
+) -> AidReport needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { AppError } {
+    let fp: str = resolve_fpcalc(fpcalc)?
+    let (duration_s, fingerprint): (f64, str) = run_fpcalc(fp, file)?
+    let path: str = AID_BASE.clone()
+    path.push("?")
+    std.url.push_query(mut path, "client", AID_CLIENT)
+    path.push("&")
+    let dur_str: str = std.text.show(duration_s)
+    std.url.push_query(mut path, "duration", dur_str)
+    path.push("&")
+    std.url.push_query(mut path, "fingerprint", fingerprint)
+    path.push("&")
+    std.url.push_query(mut path, "meta", "recordings+releasegroups+releases+compress")
+    path.push("&")
+    std.url.push_query(mut path, "api_key", api_key)
+    let resp: AidResponseIn = aid_get_json<AidResponseIn>(mut agate, path, AID_CLIENT)?
+    if resp.status != "ok" {
+        let msg: str = "AcoustID returned status "
+        msg.push(resp.status)
+        aid_error(msg)?
+    }
+    let (pick, best_score): (Option<AidPick>, f64) = aid_select(resp, min_score, duration_s)
+    let chosen: AidPick = match pick {
+        .Some(p) => p,
+        .None => return AidReport { hit: .None, best_score },
+    }
+    let discogs_id: Option<u64> = .None
+    if chosen.mb_release_id.len > 0u64 {
+        let mb_path: str = MB_BASE.clone()
+        mb_path.push("/release/")
+        mb_path.push(chosen.mb_release_id)
+        mb_path.push("?inc=url-rels&fmt=json")
+        let mb: MbReleaseIn = aid_get_json<MbReleaseIn>(mut mgate, mb_path, AID_CLIENT)?
+        discogs_id = mb_discogs_id_in(mb)
+    }
+    AidReport {
+        hit: .Some(AidInfo {
+            artist: chosen.artist,
+            title: chosen.title,
+            album: chosen.album,
+            date: chosen.date,
+            duration_s: chosen.duration_s,
+            score: chosen.score,
+            discogs_release_id: discogs_id,
+        }),
+        best_score,
+    }
+}

@@ -25,14 +25,16 @@ bloodtag get FILE
 bloodtag validate FILE
 bloodtag set FILE [--dry-run] [--force] [--no-backup]
 bloodtag batch MANIFEST
-bloodtag discogs FILE [--token T] [--interval-ms N] [--dry-run] [--force] [--no-backup]
+bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
+                     [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]
+                     [--dry-run] [--force] [--no-backup]
 ```
 
 - `get` — parse the file and return canonical fields, raw metadata summary, unsupported frames/fields, warnings, format/version, and ID3v1 presence.
 - `validate` — same parse/validation as `get` without modifying anything; intended as an agent preflight check.
 - `set` — read a JSON patch object from stdin, apply it, write safely, re-parse and verify, and return the resulting metadata.
 - `batch` — read a manifest JSON file describing multiple `set` operations; all operations are validated before any write.
-- `discogs` — look the file up on the Discogs API, pick the earliest-year matching release, and fill *empty* canonical fields from it (see below).
+- `discogs` — look the file up on the Discogs API, score candidate releases, and fill *empty* canonical fields from the best match (see below). Optional `--acoustid` runs an `fpcalc`/AcoustID fingerprint preflight first; `--release-id` pins a release directly.
 
 ## JSON contract
 
@@ -74,17 +76,22 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--dry-run] [--force] [--no-
 {
   "operations": [
     { "file": "a.mp3", "patch": { "title": "A" } },
-    { "file": "b.flac", "patch": { "artist": "B" }, "discogs": true }
+    { "file": "b.flac", "patch": { "artist": "B" }, "discogs": true,
+      "discogs_release_id": 12345, "acoustid": true }
   ],
   "dry_run": false,
   "force": false,
   "no_backup": false,
-  "discogs": { "token": "...", "interval_ms": 1100 }
+  "discogs": { "token": "...", "interval_ms": 1100 },
+  "acoustid": { "api_key": "...", "fpcalc": "fpcalc", "min_score": 0.8 }
 }
 ```
 
 - `discogs: true` on an operation runs a Discogs lookup for that file during the validation phase; fields the lookup fills that are empty in the file's tags are applied *before* the explicit `patch`, so the patch always wins on conflicts.
+- `discogs_release_id` pins the lookup to one Discogs release, skipping `/database/search`.
+- `acoustid: true` on an operation (together with `discogs: true`) runs the AcoustID preflight for that file before matching.
 - `discogs.token` is optional when `DISCOGS_TOKEN` is set in the environment. `discogs.interval_ms` overrides the default 1100 ms minimum spacing between API calls.
+- `acoustid.api_key` is optional when `ACOUSTID_API_KEY` is set (or `--acoustid-key` on the CLI). `acoustid.fpcalc` overrides the `fpcalc` binary path; `acoustid.min_score` sets the minimum AcoustID score (default 0.80).
 
 ### Responses
 
@@ -121,11 +128,22 @@ Success:
   "uri": "https://www.discogs.com/release/12345",
   "track": "Welcome to the Machine",
   "track_position": "A2",
-  "filled": ["album", "artist", "track_number"]
+  "filled": ["album", "artist", "track_number"],
+  "confidence": 87.0,
+  "confidence_level": "high",
+  "source": "discogs",
+  "candidates": [
+    { "release_id": 12345, "title": "Wish You Were Here", "artists": "Pink Floyd",
+      "released": "1975-09-12", "uri": "https://www.discogs.com/release/12345",
+      "track": "Welcome to the Machine", "track_position": "A2",
+      "duration_diff_s": 1.5, "score": 87.0 }
+  ]
 }
 ```
 
-`filled` lists the canonical fields the lookup actually set (i.e. ones that were empty).
+`filled` lists the canonical fields the lookup actually set (i.e. ones that were empty). `confidence` is a 0–100 score with `confidence_level` `"high"`/`"medium"`/`"low"`; `source` is `"discogs"`, `"acoustid+discogs"`, `"acoustid"`, or `"pinned"` (`--release-id` / `discogs_release_id`). `candidates` lists the top-ranked releases considered, best first.
+
+**Low-confidence guard:** unless `--dry-run` or `--force` is given, a match with `track: null` (when a title was provided) or `confidence_level: "low"` fails with `code: "unsafe"` (exit 3) instead of writing. `--dry-run` still returns the full match, candidates, and warnings so the best release can be pinned via `--release-id`.
 
 Failure:
 
@@ -149,10 +167,13 @@ Failure:
 `bloodtag discogs FILE` searches the [Discogs API](https://www.discogs.com/developers) for the file's release and fills metadata fields that are currently empty. It never overwrites existing values.
 
 - **Token:** Discogs requires a personal access token. Provide it via `--token`, the `DISCOGS_TOKEN` environment variable, or `discogs.token` in a batch manifest.
-- **Search:** uses `album_artist`/`artist` plus `album` when present; otherwise `artist` plus `track` (title). Among `type=release` results it picks the earliest `year` (original pressing), falling back to the first hit.
+- **Search:** uses `album_artist`/`artist` plus `album` when present; otherwise `artist` plus `track` (title). `/database/search` hits are scored on artist alignment (exact normalized match beats substring — `"Fire"` no longer matches `"Earth, Wind & Fire"` releases that contain the track), then the top candidates (up to 5) are fetched and re-scored on artist match, tracklist match (exact title + mix descriptor > base title > no match), and audio-duration proximity. Earliest year is only a tiebreak among verified matches.
+- **Normalization:** track matching ignores punctuation (`"Damn It"` matches `"Damn' It"`), preserves mix/version descriptors (`(Fly Version)`, `(Club Mix)`), and Discogs ` (N)` disambiguation suffixes are stripped from artist names. `disc_number`/`disc_total` are only written for multi-disc releases.
+- **Release pinning:** `--release-id ID` (or `"discogs_release_id"` in a batch item) skips the search and fetches `/releases/{id}` directly.
 - **Release data:** `artist`/`album_artist` from release artists, `album` from the release title, `date`/`year` from `released` (falling back to the integer `year`), `genre` from `styles` (or `genres`), `comment` from the first label catno, and `track_number`/`track_total`/`disc_number`/`disc_total` from the matched tracklist position (matched by normalized title over the flat `tracklist`; disc assignment uses `disc-track` positions, vinyl side letters, numeric restarts, and `Disc N`/`CD N` headings, with disc totals derived from audio `formats`).
-- **Rate limit:** API calls are spaced at least `interval_ms` apart (default 1100 ms, under Discogs' 60 req/min). Each file costs up to two calls (search + release).
-- **Safety:** writes go through the same backup/verify pipeline as `set`; `--dry-run` shows the planned patch and match without writing.
+- **Rate limit:** API calls are spaced at least `interval_ms` apart (default 1100 ms, under Discogs' 60 req/min). Each file costs one search plus up to five release fetches.
+- **AcoustID preflight:** `--acoustid` (CLI) or `"acoustid": true` + top-level `"acoustid"` options (batch) runs `fpcalc -json FILE` (install Chromaprint's `fpcalc`, or pass `--fpcalc`/`"fpcalc"`), queries `api.acoustid.org` (≤3 req/s), picks the best recording above `min_score` (default 0.80), and resolves a Discogs release pin through the MusicBrainz release's `url-rels`. With no confident AcoustID hit it falls back to the text search with a warning; with no Discogs match at all it can fill empty fields from AcoustID metadata (`source: "acoustid"`). Key via `--acoustid-key`, `"api_key"`, or `ACOUSTID_API_KEY`.
+- **Safety:** writes go through the same backup/verify pipeline as `set`; `--dry-run` shows the planned patch, match, and candidates without writing.
 
 ## Safety semantics
 
@@ -174,7 +195,8 @@ Failure:
 ## Layout
 
 - `main.blood` — CLI dispatch, JSON envelopes, safe-write pipeline, batch orchestration
-- `discogs.blood` — Discogs API client, rate gate, release matching, empty-field patch building
+- `discogs.blood` — Discogs API client, rate gate, candidate scoring/ranking, release matching, empty-field patch building
+- `acoustid.blood` — fpcalc fingerprinting, AcoustID lookup, MusicBrainz → Discogs release resolution
 - `model.blood` — canonical fields, patch/manifest/response types, error codes
 - `bin.blood` — endian/synchsafe/UTF-8/Latin-1 primitives
 - `mp3.blood` — ID3v2 parse/write, ID3v1 sync

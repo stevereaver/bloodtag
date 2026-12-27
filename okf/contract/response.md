@@ -59,5 +59,8 @@ with one per-file response per operation.
 - `fields` — canonical metadata; absent values are `null`.
 - `pictures` — metadata only; image bytes are never emitted in responses.
 - `discogs` — present on `discogs` commands and batch items with
-  `"discogs": true`; see [bloodtag discogs](../commands/discogs.md).
+  `"discogs": true`; includes `release_id`, `title`, `artists`, `released`,
+  `uri`, matched `track`/`track_position`, `filled`, `confidence`,
+  `confidence_level`, `source`, and ranked `candidates`. See
+  [bloodtag discogs](../commands/discogs.md).
 - `backup` — path of the sibling backup created for the write, when any.

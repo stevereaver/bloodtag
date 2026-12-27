@@ -428,3 +428,100 @@ pub fn rewrite_mp3(move data: Vec<u8>, c: Canonical) -> Vec<u8> fails { AppError
     let doc: Mp3Doc = apply_patch_mp3(move doc, c)
     serialize_mp3(move doc, c)?
 }
+
+const BR_V1_L1: [u64; 15] = [0u64, 32u64, 64u64, 96u64, 128u64, 160u64, 192u64, 224u64, 256u64, 288u64, 320u64, 352u64, 384u64, 416u64, 448u64]
+const BR_V1_L2: [u64; 15] = [0u64, 32u64, 48u64, 56u64, 64u64, 80u64, 96u64, 112u64, 128u64, 160u64, 192u64, 224u64, 256u64, 320u64, 384u64]
+const BR_V1_L3: [u64; 15] = [0u64, 32u64, 40u64, 48u64, 56u64, 64u64, 80u64, 96u64, 112u64, 128u64, 160u64, 192u64, 224u64, 256u64, 320u64]
+const BR_V2_L1: [u64; 15] = [0u64, 32u64, 48u64, 56u64, 64u64, 80u64, 96u64, 112u64, 128u64, 144u64, 160u64, 176u64, 192u64, 224u64, 256u64]
+const BR_V2_L2: [u64; 15] = [0u64, 8u64, 16u64, 24u64, 32u64, 40u64, 48u64, 56u64, 64u64, 80u64, 96u64, 112u64, 128u64, 144u64, 160u64]
+
+/// One parsed MPEG audio frame header.
+pub struct MpegHeader {
+    pub mpeg1: bool,
+    pub layer: u64,
+    pub bitrate_kbps: u64,
+    pub sample_rate: u64,
+    pub samples_per_frame: u64,
+}
+
+/// Parses the MPEG header at `at`, or returns None when the bytes are not a valid frame.
+pub fn mpeg_header_at(d: [u8], at: u64) -> Option<MpegHeader> {
+    if at + 4u64 > d.len { return .None }
+    if d[at] != 255u8 || d[at + 1u64] & 224u8 != 224u8 { return .None }
+    let b1: u64 = d[at + 1u64].to_u64()
+    let b2: u64 = d[at + 2u64].to_u64()
+    let ver: u64 = (b1 >> 3u64) & 3u64
+    if ver == 1u64 { return .None }
+    let layer: u64 = (b1 >> 1u64) & 3u64
+    if layer == 0u64 { return .None }
+    let bri: u64 = (b2 >> 4u64) & 15u64
+    if bri == 0u64 || bri == 15u64 { return .None }
+    let sri: u64 = (b2 >> 2u64) & 3u64
+    if sri == 3u64 { return .None }
+    let mpeg1: bool = ver == 3u64
+    let br: u64 = if mpeg1 {
+        if layer == 3u64 { BR_V1_L1[bri] } else if layer == 2u64 { BR_V1_L2[bri] } else { BR_V1_L3[bri] }
+    } else {
+        if layer == 3u64 { BR_V2_L1[bri] } else { BR_V2_L2[bri] }
+    }
+    if br == 0u64 { return .None }
+    let base_sr: u64 = if mpeg1 { 44100u64 } else if ver == 2u64 { 22050u64 } else { 11025u64 }
+    let sr: u64 = base_sr >> sri
+    let spf: u64 = if layer == 3u64 { 384u64 } else if layer == 1u64 { 1152u64 } else if mpeg1 { 1152u64 } else { 576u64 }
+    .Some(MpegHeader { mpeg1, layer, bitrate_kbps: br, sample_rate: sr, samples_per_frame: spf })
+}
+
+/// Finds the first valid MPEG frame header in `d`, returning its offset.
+fn first_mpeg_frame(d: [u8]) -> Option<u64> {
+    let limit: u64 = if d.len > 65536u64 { 65536u64 } else { d.len }
+    let i: u64 = 0u64
+    loop (p: u64 = i) {
+        if p + 4u64 > limit { break .None }
+        if mpeg_header_at(d, p).is_some() { break .Some(p) } else { continue(p + 1u64) }
+    }
+}
+
+/// Finds a 4-byte ASCII marker in `d` within `[from, to)`, returning its offset or `to`.
+fn find_marker(d: [u8], from: u64, to: u64, m0: u8, m1: u8, m2: u8, m3: u8) -> u64 {
+    let i: u64 = from
+    loop (p: u64 = i) {
+        if p + 4u64 > to || p + 4u64 > d.len { break to }
+        if d[p] == m0 && d[p + 1u64] == m1 && d[p + 2u64] == m2 && d[p + 3u64] == m3 { break p } else { continue(p + 1u64) }
+    }
+}
+
+fn be32_at(d: [u8], at: u64) -> u64 {
+    be32(d, at)
+}
+
+/// Estimates audio duration in seconds from raw MPEG audio bytes.
+/// Prefers Xing/Info/VBRI frame counts; falls back to a CBR bitrate estimate.
+pub fn mp3_duration_seconds(audio: [u8]) -> Option<f64> {
+    let at: u64 = match first_mpeg_frame(audio) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let h: MpegHeader = match mpeg_header_at(audio, at) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let scan_to: u64 = if at + 512u64 < audio.len { at + 512u64 } else { audio.len }
+    let xing: u64 = find_marker(audio, at, scan_to, 88u8, 105u8, 110u8, 103u8)
+    let info: u64 = if xing < scan_to { scan_to } else { find_marker(audio, at, scan_to, 73u8, 110u8, 102u8, 111u8) }
+    let vbri: u64 = if xing < scan_to || info < scan_to { scan_to } else { find_marker(audio, at, scan_to, 86u8, 66u8, 82u8, 73u8) }
+    let mark: u64 = if xing < scan_to { xing } else if info < scan_to { info } else if vbri < scan_to { vbri } else { scan_to }
+    if mark < scan_to {
+        let frames_at: u64 = if mark == vbri { mark + 14u64 } else { mark + 8u64 }
+        if frames_at + 4u64 <= audio.len {
+            let flags: u64 = if mark == vbri { 1u64 } else { be32_at(audio, mark + 4u64) }
+            if mark == vbri || flags & 1u64 != 0u64 {
+                let frames: u64 = be32_at(audio, frames_at)
+                if frames > 0u64 {
+                    return .Some(frames.to_f64() * h.samples_per_frame.to_f64() / h.sample_rate.to_f64())
+                }
+            }
+        }
+    }
+    if h.bitrate_kbps == 0u64 || audio.len < 100u64 { return .None }
+    .Some(audio.len.to_f64() * 8.0 / (h.bitrate_kbps.to_f64() * 1000.0))
+}

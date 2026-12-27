@@ -14,8 +14,9 @@ bloodtag batch MANIFEST
 
 The manifest is a JSON file; see the [batch manifest](../contract/batch-manifest.md)
 contract. Manifest-level `dry_run`, `force`, and `no_backup` apply to all
-operations, and a manifest-level `discogs` block supplies a token and rate
-interval for items with `"discogs": true`.
+operations, and manifest-level `discogs`/`acoustid` blocks supply tokens,
+rate intervals, and AcoustID settings for items with `"discogs": true` /
+`"acoustid": true` (plus optional per-item `discogs_release_id` pins).
 
 # Behavior
 

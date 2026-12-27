@@ -26,12 +26,30 @@ generate a personal access token) rather than guessing.
 
 - Search uses `album_artist`/`artist` plus `album` when present; otherwise
   `artist` plus `track` (title).
-- Among `type=release` results it picks the **earliest `year`** (original
-  pressing), falling back to the first hit.
+- `/database/search` hits are scored on artist alignment (exact normalized
+  match beats substring; unrelated artists are dropped when a known artist is
+  queried), then the top candidates (up to 5) are fetched and re-scored on
+  artist match, tracklist match, and audio-duration proximity. Earliest year
+  is only a tiebreak among verified matches.
+- Track matching ignores punctuation (`"Damn It"` matches `"Damn' It"`),
+  preserves mix/version descriptors (`(Fly Version)`, `(Club Mix)`), strips
+  ` (N)` disambiguation suffixes from artist names, and uses the file's audio
+  duration (MP3 frame/Xing or CBR fallback, FLAC STREAMINFO) against Discogs
+  track durations as a scoring signal.
+- `"discogs_release_id"` / `--release-id` pins a release and skips the
+  search; use it after inspecting `candidates` in a dry run.
+- Unless `--dry-run`/`--force`, a `track: null` match (with a known title) or
+  `confidence_level: "low"` fails with `code: "unsafe"` (exit 3).
+- `--acoustid` / `"acoustid": true` runs an fpcalc + AcoustID preflight that
+  can pin or seed the Discogs match (`source: "acoustid+discogs"`) or fill
+  empty fields directly (`source: "acoustid"`). Requires `fpcalc` on PATH or
+  `--fpcalc`/`"fpcalc"`, and an API key via `--acoustid-key`,
+  `ACOUSTID_API_KEY`, or `"acoustid": { "api_key": ... }`.
 - Release data maps to canonical fields: artists → `artist`/`album_artist`,
   release title → `album`, `released` (fallback integer `year`) → `date`/`year`,
   `styles` (fallback `genres`) → `genre`, first label catno → `comment`, and
-  tracklist position → `track_number`/`track_total`/`disc_number`/`disc_total`.
+  tracklist position → `track_number`/`track_total`/`disc_number`/`disc_total`
+  (disc fields only on multi-disc releases).
 - Tracklist matching is by normalized title over the flat `tracklist`;
   disc assignment uses `disc-track` positions, vinyl side letters, numeric
   restarts, and `Disc N`/`CD N` headings. Disc totals derive from audio
@@ -43,15 +61,19 @@ generate a personal access token) rather than guessing.
   items the explicit `patch` is applied after the lookup fill, so the patch
   wins on conflicts.
 - **Rate limit.** Calls are spaced ≥ `interval_ms` (default 1100 ms; Discogs
-  allows 60 req/min). Each file costs up to two calls (search + release). Do
-  not parallelize or shorten this for bulk runs.
-- **Verify the match.** `filled: []` means the lookup matched but nothing was
-  empty — check `release_id`/`uri` in the `discogs` response object before
-  trusting a bulk run.
+  allows 60 req/min). Each file costs one search plus up to five release
+  fetches. Do not parallelize or shorten this for bulk runs.
+- **Verify the match.** Check `confidence_level`, `track`, and `candidates`
+  in the `discogs` response object before trusting a bulk run; pin a better
+  release with `discogs_release_id` when the top candidate is wrong.
 
 # Recommended flow
 
-1. `bloodtag discogs FILE --dry-run` — inspect the `discogs` match block.
-2. If the release is right, re-run without `--dry-run`.
-3. For many files, build a batch manifest with `"discogs": true` per item and
+1. `bloodtag discogs FILE --dry-run` — inspect the `discogs` match block,
+   `confidence_level`, and `candidates`.
+2. If the release is right, re-run without `--dry-run`; if a lower-ranked
+   candidate is better, re-run with `--release-id <id>`.
+3. For files with missing/ambiguous text tags, try `--acoustid` first (needs
+   `fpcalc` and an AcoustID key).
+4. For many files, build a batch manifest with `"discogs": true` per item and
   `discogs.token`/`interval_ms` at the top level; dry-run a sample first.

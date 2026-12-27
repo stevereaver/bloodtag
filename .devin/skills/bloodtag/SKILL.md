@@ -25,7 +25,9 @@ bloodtag get FILE
 bloodtag validate FILE
 bloodtag set FILE [--dry-run] [--force] [--no-backup]
 bloodtag batch MANIFEST [--dry-run equivalent via manifest flags]
-bloodtag discogs FILE [--token T] [--interval-ms N] [--dry-run] [--force] [--no-backup]
+bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
+                     [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]
+                     [--dry-run] [--force] [--no-backup]
 ```
 
 - `get` / `validate` — parse and report canonical `fields`, `pictures` (metadata
@@ -65,17 +67,22 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--dry-run] [--force] [--no-
 {
   "operations": [
     { "file": "a.mp3", "patch": { "title": "A" } },
-    { "file": "b.flac", "patch": {}, "discogs": true }
+    { "file": "b.flac", "patch": {}, "discogs": true,
+      "discogs_release_id": 12345, "acoustid": true }
   ],
   "dry_run": false, "force": false, "no_backup": false,
-  "discogs": { "token": "...", "interval_ms": 1100 }
+  "discogs": { "token": "...", "interval_ms": 1100 },
+  "acoustid": { "api_key": "...", "fpcalc": "fpcalc", "min_score": 0.8 }
 }
 ```
 
 - `"discogs": true` on an item runs a Discogs lookup during validation; fields it
   fills that are empty are applied *before* the explicit `patch` (patch wins).
+- `"discogs_release_id"` pins the lookup to one release (skips search);
+  `"acoustid": true` runs the AcoustID preflight for that item.
 - `discogs.token` falls back to the `DISCOGS_TOKEN` env var; `interval_ms`
-  defaults to 1100.
+  defaults to 1100. `acoustid.api_key` falls back to `ACOUSTID_API_KEY`;
+  `acoustid.min_score` defaults to 0.80.
 
 ## Discogs backfill
 
@@ -83,25 +90,44 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--dry-run] [--force] [--no-
 on Discogs and fill empty canonical fields:
 
 - Search: `album_artist`/`artist` + `album`, else `artist` + `track` (title).
-  Among `type=release` hits it picks the **earliest `year`** (original pressing).
+  Search hits are scored on artist alignment, then the top candidates (up to
+  5) are fetched and re-scored on artist match, tracklist match (exact title +
+  mix descriptor > base title > no match), and audio-duration proximity.
+  Earliest year is only a tiebreak among verified matches.
+- Matching is punctuation-insensitive (`"Damn It"` ≈ `"Damn' It"`), preserves
+  mix descriptors (`(Fly Version)`), strips ` (N)` artist suffixes, and only
+  writes `disc_number`/`disc_total` on multi-disc releases.
+- **Release pinning:** `--release-id ID` / `"discogs_release_id"` fetches
+  `/releases/{id}` directly — use it to pick a lower-ranked `candidates` entry.
+- **Confidence guard:** unless `--dry-run`/`--force`, `track: null` (with a
+  known title) or `confidence_level: "low"` fails `unsafe` (exit 3).
+- **AcoustID:** `--acoustid` (+ `--acoustid-key`/`--fpcalc`/`--min-score`, or
+  manifest `"acoustid"`) fingerprints the audio via `fpcalc`, queries
+  api.acoustid.org, and can pin/seed the Discogs match
+  (`source: "acoustid+discogs"`) or fill fields directly (`"acoustid"`).
 - Fills: `artist`, `album_artist`, `album`, `date`/`year` (from `released`),
   `genre` (from `styles`, fallback `genres`), `comment` (first label catno),
   `track_number`/`track_total`/`disc_number`/`disc_total` (matched tracklist
   position by normalized title).
 - **Rate limit:** API calls are spaced ≥ `interval_ms` (default 1100 ms) apart —
   do not parallelize or shorten this for bulk runs; Discogs allows 60 req/min.
+  Each file costs one search plus up to five release fetches.
 - **Auth:** `--token`, manifest `discogs.token`, or `DISCOGS_TOKEN`. If the user
   hasn't supplied a token, ask for one (Discogs → Settings → Developers →
   generate a personal access token) rather than guessing.
 - Response `discogs` object reports `release_id`, `title`, `artists`,
-  `released`, `uri`, matched `track`/`track_position`, and `filled` (fields
-  actually set). `filled: []` means the lookup matched but nothing was empty.
+  `released`, `uri`, matched `track`/`track_position`, `filled` (fields
+  actually set), `confidence`/`confidence_level`, `source`, and `candidates`
+  (ranked releases considered). `filled: []` means the lookup matched but
+  nothing was empty.
 
 ## Recommended agent workflow
 
 1. `bloodtag validate FILE` (or `get`) to inspect current tags and warnings.
 2. For Discogs backfill: `bloodtag discogs FILE --dry-run` first; check the
-   `discogs` match block (right release? sensible `filled` list?) before writing.
+   `discogs` match block (right release? `confidence_level`? sensible
+   `filled` list? better `candidates` entry to pin via `--release-id`?)
+   before writing. For files with missing/ambiguous tags, try `--acoustid`.
 3. To write: same command without `--dry-run`. Backups are automatic
    (`<file>.bloodtag-backup`); use `--force`/`--no-backup` only if asked.
 4. For bulk work, generate a batch manifest and run `bloodtag batch
@@ -120,6 +146,7 @@ on Discogs and fill empty canonical fields:
 
 ## Repo layout
 
-`main.blood` CLI/batch pipeline · `discogs.blood` Discogs client + matching ·
+`main.blood` CLI/batch pipeline · `discogs.blood` Discogs client + scoring ·
+`acoustid.blood` fpcalc/AcoustID/MusicBrainz preflight ·
 `model.blood` types · `mp3.blood`/`flac.blood` parsers · `tags.blood` patch
 logic · `bloodtag_tests.blood` tests · `schemas/` JSON Schemas for the contract.

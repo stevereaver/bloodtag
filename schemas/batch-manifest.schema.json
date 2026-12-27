@@ -15,7 +15,9 @@
         "properties": {
           "file": { "type": "string", "minLength": 1 },
           "patch": { "$ref": "patch.schema.json" },
-          "discogs": { "type": "boolean" }
+          "discogs": { "type": "boolean" },
+          "discogs_release_id": { "type": "integer", "minimum": 1 },
+          "acoustid": { "type": "boolean" }
         }
       }
     },
@@ -28,6 +30,15 @@
       "properties": {
         "token": { "type": "string" },
         "interval_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "acoustid": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "api_key": { "type": "string" },
+        "fpcalc": { "type": "string" },
+        "min_score": { "type": "number", "minimum": 0, "maximum": 1 }
       }
     }
   }
