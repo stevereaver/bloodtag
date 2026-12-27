@@ -45,11 +45,13 @@ generate a personal access token) rather than guessing.
   empty fields directly (`source: "acoustid"`). Requires `fpcalc` on PATH or
   `--fpcalc`/`"fpcalc"`, and an API key via `--acoustid-key`,
   `ACOUSTID_API_KEY`, or `"acoustid": { "api_key": ... }`.
-- Release data maps to canonical fields: artists → `artist`/`album_artist`,
-  release title → `album`, `released` (fallback integer `year`) → `date`/`year`,
-  `styles` (fallback `genres`) → `genre`, first label catno → `comment`, and
-  tracklist position → `track_number`/`track_total`/`disc_number`/`disc_total`
-  (disc fields only on multi-disc releases).
+- Release data maps to canonical fields: matched tracklist title → `title`
+  (falling back to the AcoustID title when no tracklist row matches), artists →
+  `artist`/`album_artist`, release title → `album`, `released` (fallback integer
+  `year`) → `date`/`year`, `styles` (fallback `genres`) → `genre`, first label
+  catno → `comment`, and tracklist position →
+  `track_number`/`track_total`/`disc_number`/`disc_total` (disc fields only on
+  multi-disc releases).
 - Tracklist matching is by normalized title over the flat `tracklist`;
   disc assignment uses `disc-track` positions, vinyl side letters, numeric
   restarts, and `Disc N`/`CD N` headings. Disc totals derive from audio

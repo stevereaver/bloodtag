@@ -105,10 +105,11 @@ on Discogs and fill empty canonical fields:
   manifest `"acoustid"`) fingerprints the audio via `fpcalc`, queries
   api.acoustid.org, and can pin/seed the Discogs match
   (`source: "acoustid+discogs"`) or fill fields directly (`"acoustid"`).
-- Fills: `artist`, `album_artist`, `album`, `date`/`year` (from `released`),
-  `genre` (from `styles`, fallback `genres`), `comment` (first label catno),
-  `track_number`/`track_total`/`disc_number`/`disc_total` (matched tracklist
-  position by normalized title).
+- Fills: `title` (matched tracklist title, falling back to AcoustID when no
+  tracklist row matches), `artist`, `album_artist`, `album`, `date`/`year`
+  (from `released`), `genre` (from `styles`, fallback `genres`), `comment`
+  (first label catno), `track_number`/`track_total`/`disc_number`/`disc_total`
+  (matched tracklist position by normalized title).
 - **Rate limit:** API calls are spaced ≥ `interval_ms` (default 1100 ms) apart —
   do not parallelize or shorten this for bulk runs; Discogs allows 60 req/min.
   Each file costs one search plus up to five release fetches.

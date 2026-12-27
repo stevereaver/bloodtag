@@ -286,7 +286,7 @@ test "dg_build_patch fills only empty fields" {
         score: 4u64,
         duration_s: .None,
     })
-    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, hit)
+    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, hit, .None)
     assert p.artist == .Some("Pink Floyd")
     assert p.album == .Some("Wish You Were Here")
     assert p.album_artist == .Some("Pink Floyd")
@@ -295,20 +295,70 @@ test "dg_build_patch fills only empty fields" {
     assert p.comment == .Some("EMA 767")
     assert p.track_number == .Some(2u64)
     assert p.track_total == .Some(2u64)
+    assert p.title == .Some("Welcome to the Machine")
+    assert filled.contains("title")
     assert filled.contains("album")
     assert filled.contains("track_number")
 }
 
 test "dg_build_patch does not overwrite existing fields" {
     let c: Canonical = std.Default.default()
+    c.title = .Some("Existing Title")
     c.artist = .Some("Someone Else")
     c.album = .Some("Existing Album")
     let rel: DgRelease = dg_release_fixture()
-    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, .None)
+    let hit: Option<DgTrackHit> = .Some(DgTrackHit {
+        number: 2u64,
+        total: 2u64,
+        disc: 1u64,
+        disc_total: 1u64,
+        title: "Welcome to the Machine".clone(),
+        position: "A2".clone(),
+        score: 4u64,
+        duration_s: .None,
+    })
+    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, hit, .None)
+    assert p.title == .None
     assert p.artist == .None
     assert p.album == .None
     assert p.album_artist == .Some("Pink Floyd")
+    assert !filled.contains("title")
     assert !filled.contains("artist")
+}
+
+test "dg_build_patch falls back to AcoustID title without a track hit" {
+    let c: Canonical = std.Default.default()
+    let rel: DgRelease = dg_release_fixture()
+    let aid: AidInfo = AidInfo {
+        artist: "Pink Floyd".clone(),
+        title: "AcoustID Title".clone(),
+        album: "Wish You Were Here".clone(),
+        date: "1975-09-12".clone(),
+        duration_s: 400.0,
+        score: 0.95,
+        discogs_release_id: .None,
+    }
+    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, .None, .Some(aid))
+    assert p.title == .Some("AcoustID Title")
+    assert filled.contains("title")
+}
+
+test "dg_build_patch does not overwrite existing title with AcoustID fallback" {
+    let c: Canonical = std.Default.default()
+    c.title = .Some("Existing Title")
+    let rel: DgRelease = dg_release_fixture()
+    let aid: AidInfo = AidInfo {
+        artist: "Pink Floyd".clone(),
+        title: "AcoustID Title".clone(),
+        album: "Wish You Were Here".clone(),
+        date: "1975-09-12".clone(),
+        duration_s: 400.0,
+        score: 0.95,
+        discogs_release_id: .None,
+    }
+    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, .None, .Some(aid))
+    assert p.title == .None
+    assert !filled.contains("title")
 }
 
 fn dg_clear1() -> Vec<str> {
@@ -325,7 +375,7 @@ fn dg_clear2() -> Vec<str> {
 
 test "merge_patches prefers explicit patch fields" {
     let dg: Patch = Patch {
-        title: .None, artist: .Some("DG Artist"), album: .Some("DG Album"), album_artist: .None,
+        title: .Some("DG Title"), artist: .Some("DG Artist"), album: .Some("DG Album"), album_artist: .None,
         composer: .None, comment: .None, genre: .None, track_number: .Some(3u64), track_total: .None,
         disc_number: .None, disc_total: .None, date: .None, year: .None, lyrics: .None,
         pictures: .None, clear: .Some(dg_clear1()),
@@ -346,6 +396,31 @@ test "merge_patches prefers explicit patch fields" {
     assert clears.len() == 2u64
     assert clears.contains("comment")
     assert clears.contains("genre")
+}
+
+fn dg_clear_title() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("title")
+    v
+}
+
+test "merge_patches clear title suppresses discogs title" {
+    let dg: Patch = Patch {
+        title: .Some("DG Title"), artist: .None, album: .None, album_artist: .None,
+        composer: .None, comment: .None, genre: .None, track_number: .None, track_total: .None,
+        disc_number: .None, disc_total: .None, date: .None, year: .None, lyrics: .None,
+        pictures: .None, clear: .None,
+    }
+    let user: Patch = Patch {
+        title: .None, artist: .None, album: .None, album_artist: .None,
+        composer: .None, comment: .None, genre: .None, track_number: .None, track_total: .None,
+        disc_number: .None, disc_total: .None, date: .None, year: .None, lyrics: .None,
+        pictures: .None, clear: .Some(dg_clear_title()),
+    }
+    let m: Patch = merge_patches(mut dg, user)
+    assert m.title == .None
+    let clears: Vec<str> = match m.clear { .Some(v) => v, .None => [] }
+    assert clears.contains("title")
 }
 
 test "dg_lookup ranks release containing the track over an older miss" {

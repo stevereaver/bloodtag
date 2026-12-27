@@ -38,9 +38,10 @@ preserves mix/version descriptors (`(Fly Version)`, `(Club Mix)`), and
 strips Discogs ` (N)` disambiguation suffixes from artist names.
 `disc_number`/`disc_total` are only written for multi-disc releases.
 
-It then fills only fields that are currently empty: `artist`,
-`album_artist`, `album`, `date`/`year`, `genre` (from `styles`, fallback
-`genres`), `comment` (first label catno), and
+It then fills only fields that are currently empty: `title` (from the
+matched tracklist title, falling back to the AcoustID title when no tracklist
+row matches), `artist`, `album_artist`, `album`, `date`/`year`, `genre` (from
+`styles`, fallback `genres`), `comment` (first label catno), and
 `track_number`/`track_total`/`disc_number`/`disc_total` from the matched
 tracklist position.
 
