@@ -509,6 +509,22 @@ test "aid_select_json filters below min_score and handles bad json" {
     assert pick2.is_none()
 }
 
+test "aid_select_json decodes releasegroups with object date" {
+    let body: str = "{\"status\":\"ok\",\"results\":[{\"id\":\"c2d63733-1111-4222-8333-444455556666\",\"score\":0.953},{\"id\":\"41a266ec-7777-4888-8999-000011112222\",\"score\":0.858,\"recordings\":[{\"artists\":[{\"id\":\"a1b2c3d4-5555-4666-8777-888899990000\",\"name\":\"Alison Limerick\"}],\"duration\":452.573,\"id\":\"cc43b7d9-3333-4444-8555-666677778888\",\"title\":\"Love Come Down (PG Tips Anthem mix)\",\"releasegroups\":[{\"id\":\"b2c3d4e5-9999-4aaa-8bbb-ccccddddeeee\",\"title\":\"Club Classics\",\"type\":\"Album\",\"secondarytypes\":[\"Compilation\"],\"releases\":[{\"country\":\"GB\",\"date\":{\"day\":15,\"month\":7,\"year\":1996},\"id\":\"895ab118-6d46-4101-8e4d-8706244d272a\",\"medium_count\":1,\"track_count\":9}]}]}]}]}"
+    let (pick, best): (Option<AidPick>, f64) = aid_select_json(body, 0.8, 452.0)
+    assert best == 0.953
+    match pick {
+        .Some(p) => {
+            assert p.title == "Love Come Down (PG Tips Anthem mix)"
+            assert p.artist == "Alison Limerick"
+            assert p.album == "Club Classics"
+            assert p.date == "1996-07-15"
+            assert p.mb_release_id == "895ab118-6d46-4101-8e4d-8706244d272a"
+        },
+        .None => assert false,
+    }
+}
+
 test "mb_discogs_id extracts release id from url-rels" {
     let body: str = "{\"relations\":[{\"type\":\"discogs\",\"url\":{\"resource\":\"https://www.discogs.com/release/12345\"}},{\"type\":\"other\",\"url\":{\"resource\":\"https://example.com\"}}]}"
     assert mb_discogs_id(body) == .Some(12345u64)

@@ -3,6 +3,8 @@ namespace bloodtag
 const AID_BASE: str = "https://api.acoustid.org/v2/lookup"
 const MB_BASE: str = "https://musicbrainz.org/ws/2"
 const AID_CLIENT: str = "bloodtag/0.1.0"
+/// MusicBrainz asks for a contactable User-Agent: app version plus project URL.
+const MB_UA: str = "bloodtag/0.1.0 (https://github.com/anomalyco/bloodtag)"
 /// AcoustID allows a generous rate; 334 ms between calls stays under 3 req/s.
 pub const AID_INTERVAL_MS: u64 = 334u64
 /// MusicBrainz asks for at most 1 request/second.
@@ -44,11 +46,28 @@ struct AidArtistIn {
     name: str = "",
 }
 
+/// AcoustID date object: {"year": 1996, "month": 7, "day": 15}, every field optional.
+@derive(std.Json)
+struct AidDateIn {
+    year: u64 = 0u64,
+    month: u64 = 0u64,
+    day: u64 = 0u64,
+}
+
 @derive(std.Json)
 struct AidReleaseIn {
     id: str = "",
     title: str = "",
-    date: str = "",
+    /// Either a "YYYY[-MM[-DD]]" string or an [[AidDateIn]] object.
+    date: std.json.Value = .Null,
+}
+
+@derive(std.Json)
+struct AidReleaseGroupIn {
+    id: str = "",
+    /// Album title.
+    title: str = "",
+    releases: Vec<AidReleaseIn> = [],
 }
 
 @derive(std.Json)
@@ -57,6 +76,7 @@ struct AidRecordingIn {
     title: str = "",
     artists: Vec<AidArtistIn> = [],
     releases: Vec<AidReleaseIn> = [],
+    releasegroups: Vec<AidReleaseGroupIn> = [],
 }
 
 @derive(std.Json)
@@ -108,6 +128,45 @@ fn aid_join_names(items: Vec<AidArtistIn>) -> str {
     out
 }
 
+/// Appends `n` as two digits for ISO date fragments.
+fn aid_pad2(mut s: str, n: u64) {
+    if n < 10u64 { s.push("0") }
+    std.text.push_u64(mut s, n)
+}
+
+/// Formats a decoded AcoustID date object as "YYYY", "YYYY-MM" or "YYYY-MM-DD".
+fn aid_date_fmt(d: AidDateIn) -> str {
+    if d.year == 0u64 { return "" }
+    let s: str = ""
+    std.text.push_u64(mut s, d.year)
+    if d.month == 0u64 { return s }
+    s.push("-")
+    aid_pad2(mut s, d.month)
+    if d.day == 0u64 { return s }
+    s.push("-")
+    aid_pad2(mut s, d.day)
+    s
+}
+
+/// Normalizes an AcoustID `date` value — a "YYYY[-MM[-DD]]" string or a
+/// {"year":…,"month":…,"day":…} object — to a single date string.
+fn aid_date_text(v: std.json.Value) -> str {
+    if v is std.json.Value.Str {
+        let s: str = std.text.show(v)
+        return try { std.json.decode<str>(s)? } catch {
+            std.json.Bad { .. } => "",
+        }
+    }
+    if v is std.json.Value.Object {
+        let s: str = std.text.show(v)
+        let d: AidDateIn = try { std.json.decode<AidDateIn>(s)? } catch {
+            std.json.Bad { .. } => return "",
+        }
+        return aid_date_fmt(d)
+    }
+    ""
+}
+
 /// An AcoustID recording chosen from a lookup response, before the
 /// MusicBrainz -> Discogs resolution step.
 pub struct AidPick {
@@ -138,10 +197,22 @@ pub fn aid_select(resp: AidResponseIn, min_score: f64, duration_s: f64) -> (Opti
             let album: str = ""
             let date: str = ""
             let mbid: str = ""
-            if r.releases.len() > 0u64 {
-                album = r.releases[0].title.clone()
-                date = r.releases[0].date.clone()
-                mbid = r.releases[0].id.clone()
+            // Releases usually nest under releasegroups (where the album title
+            // lives); fall back to releases attached directly to the recording.
+            for k in 0..r.releasegroups.len() {
+                let g: AidReleaseGroupIn = r.releasegroups[k].clone()
+                if g.releases.len() == 0u64 { continue }
+                album = g.title.clone()
+                if album.len == 0u64 { album = g.releases[0].title.clone() }
+                date = aid_date_text(g.releases[0].date.clone())
+                mbid = g.releases[0].id.clone()
+                break
+            }
+            if mbid.len == 0u64 && r.releases.len() > 0u64 {
+                let rel: AidReleaseIn = r.releases[0].clone()
+                album = rel.title.clone()
+                date = aid_date_text(rel.date.clone())
+                mbid = rel.id.clone()
             }
             pick = .Some(AidPick {
                 artist: aid_join_names(r.artists),
@@ -237,12 +308,8 @@ pub fn mb_discogs_id(text: str) -> Option<u64> {
     mb_discogs_id_in(rel)
 }
 
-fn aid_get(mut gate: RateGate, url: str, ua: str) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { AppError } {
+fn aid_send(mut gate: RateGate, req: http.ClientRequest) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { AppError } {
     rate_wait(mut gate)
-    let req0: http.ClientRequest = http.ClientRequest.get(url)
-    let req: http.ClientRequest = try { req0.with_header("User-Agent", ua)? } catch {
-        _ => fail AppError { code: "bad_request", message: "invalid header" },
-    }
     try {
         http.Client.execute(req)?
     } catch {
@@ -250,8 +317,7 @@ fn aid_get(mut gate: RateGate, url: str, ua: str) -> http.ClientResponse needs {
     }
 }
 
-fn aid_get_json<T: std.Json>(mut gate: RateGate, path: str, ua: str) -> T needs { http.Client, std.sys.Clock } fails { AppError } {
-    let resp: http.ClientResponse = aid_get(mut gate, path, ua)?
+fn aid_response_json<T: std.Json>(resp: http.ClientResponse) -> T fails { AppError } {
     if !resp.is_ok() {
         let msg: str = "metadata lookup returned HTTP "
         std.text.push_u64(mut msg, resp.status.to_u64())
@@ -262,6 +328,30 @@ fn aid_get_json<T: std.Json>(mut gate: RateGate, path: str, ua: str) -> T needs 
     } catch {
         _ => fail AppError { code: "acoustid_error", message: "metadata lookup returned invalid JSON" },
     }
+}
+
+fn aid_get_json<T: std.Json>(mut gate: RateGate, path: str, ua: str) -> T needs { http.Client, std.sys.Clock } fails { AppError } {
+    let req0: http.ClientRequest = http.ClientRequest.get(path)
+    let req: http.ClientRequest = try { req0.with_header("User-Agent", ua)? } catch {
+        _ => fail AppError { code: "bad_request", message: "invalid header" },
+    }
+    let resp: http.ClientResponse = aid_send(mut gate, req)?
+    aid_response_json<T>(resp)?
+}
+
+/// POSTs an `application/x-www-form-urlencoded` body; used for the AcoustID
+/// lookup so long fingerprints never hit URL length limits.
+fn aid_post_json<T: std.Json>(mut gate: RateGate, url: str, body: str, ua: str) -> T needs { http.Client, std.sys.Clock } fails { AppError } {
+    let req0: http.ClientRequest = http.ClientRequest.post(url)
+    let req1: http.ClientRequest = try { req0.with_header("User-Agent", ua)? } catch {
+        _ => fail AppError { code: "bad_request", message: "invalid header" },
+    }
+    let req2: http.ClientRequest = try { req1.with_header("Content-Type", "application/x-www-form-urlencoded")? } catch {
+        _ => fail AppError { code: "bad_request", message: "invalid header" },
+    }
+    let req: http.ClientRequest = req2.with_text_body(body)
+    let resp: http.ClientResponse = aid_send(mut gate, req)?
+    aid_response_json<T>(resp)?
 }
 
 /// Runs `fpcalc -json <file>` and returns (duration seconds, fingerprint).
@@ -313,19 +403,20 @@ pub fn aid_lookup(
 ) -> AidReport needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { AppError } {
     let fp: str = resolve_fpcalc(fpcalc)?
     let (duration_s, fingerprint): (f64, str) = run_fpcalc(fp, file)?
-    let path: str = AID_BASE.clone()
-    path.push("?")
-    std.url.push_query(mut path, "client", AID_CLIENT)
-    path.push("&")
-    let dur_str: str = std.text.show(duration_s)
-    std.url.push_query(mut path, "duration", dur_str)
-    path.push("&")
-    std.url.push_query(mut path, "fingerprint", fingerprint)
-    path.push("&")
-    std.url.push_query(mut path, "meta", "recordings+releasegroups+releases+compress")
-    path.push("&")
-    std.url.push_query(mut path, "api_key", api_key)
-    let resp: AidResponseIn = aid_get_json<AidResponseIn>(mut agate, path, AID_CLIENT)?
+    // AcoustID v2 rejects fractional durations and has no `api_key` param:
+    // `client` carries the application API key, sent in a POST form body.
+    let dur_u: u64 = std.f64.round(duration_s).to_u64()
+    let dur_str: str = ""
+    std.text.push_u64(mut dur_str, dur_u)
+    let body: str = ""
+    std.url.push_query(mut body, "client", api_key)
+    body.push("&")
+    std.url.push_query(mut body, "duration", dur_str)
+    body.push("&")
+    std.url.push_query(mut body, "fingerprint", fingerprint)
+    body.push("&")
+    std.url.push_query(mut body, "meta", "recordings releasegroups releases compress")
+    let resp: AidResponseIn = aid_post_json<AidResponseIn>(mut agate, AID_BASE, body, AID_CLIENT)?
     if resp.status != "ok" {
         let msg: str = "AcoustID returned status "
         msg.push(resp.status)
@@ -342,7 +433,7 @@ pub fn aid_lookup(
         mb_path.push("/release/")
         mb_path.push(chosen.mb_release_id)
         mb_path.push("?inc=url-rels&fmt=json")
-        let mb: MbReleaseIn = aid_get_json<MbReleaseIn>(mut mgate, mb_path, AID_CLIENT)?
+        let mb: MbReleaseIn = aid_get_json<MbReleaseIn>(mut mgate, mb_path, MB_UA)?
         discogs_id = mb_discogs_id_in(mb)
     }
     AidReport {
