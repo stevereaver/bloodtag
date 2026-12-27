@@ -24,7 +24,7 @@ Canonical fields, all optional:
 | :---- | :---- | :---- |
 | `title`, `artist`, `album`, `album_artist`, `composer`, `comment`, `genre`, `lyrics` | string or null | Text metadata. |
 | `track_number`, `track_total`, `disc_number`, `disc_total` | integer ≥ 0 or null | Track/disc positions and totals. |
-| `date`, `year` | string or null | Kept consistent: setting one derives the other when unambiguous. |
+| `date`, `year` | string or null | Kept consistent: setting one derives the other when unambiguous; zero placeholders (`"0"`, `"0000"`) are unset and only valid four-digit non-zero years are retained. |
 | `pictures` | array or null | Replaces the full picture list; see below. |
 | `clear` | array of field names or null | Removes the listed fields (`title` … `lyrics`, `pictures`). |
 
@@ -37,4 +37,5 @@ Canonical fields, all optional:
   `mime_type`, exactly one of `data_base64` or `path`, and optional `type`
   (0–255, default 3) and `description`.
 - `date`/`year` consistency is automatic; do not try to keep them in sync
-  manually.
+  manually. Invalid or zero placeholder years are dropped during normalization
+  rather than written in a form that cannot roundtrip.

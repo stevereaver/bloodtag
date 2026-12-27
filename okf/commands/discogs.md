@@ -58,7 +58,16 @@ matched tracklist title, falling back to the AcoustID title when no tracklist
 row matches), `artist`, `album_artist`, `album`, `date`/`year`, `genre` (from
 `styles`, fallback `genres`), `comment` (first label catno), and
 `track_number`/`track_total`/`disc_number`/`disc_total` from the matched
-tracklist position.
+tracklist position. For backfill purposes, placeholders count as empty:
+genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), zero date/year
+`"0"`/`"0000"`, and generic CD-rip titles such as `Track 08` or
+`audiotrack 17`, plus any title still ending in `.mp3` or `.flac`.
+
+A generic `Track NN` title without an artist or a real AcoustID title is not
+accepted as confident text evidence: the reported confidence is capped low and
+the normal safety guard refuses the write. When AcoustID supplies a real title,
+bloodtag uses that title -- not `Track NN` -- for the Discogs tracklist match
+and title backfill.
 
 # Release pinning
 
@@ -75,8 +84,9 @@ The response's `discogs` object includes `confidence` (0–100),
 — the ranked releases considered. Unless `--dry-run` or `--force` is given,
 a match with `track: null` (when a title was provided) or
 `confidence_level: "low"` fails with `code: "unsafe"` (exit 3) rather than
-writing a bad match. `--dry-run` always returns the full match, candidates,
-and warnings for inspection.
+writing a bad match. Generic rip titles are capped to low confidence when
+there is no artist or real AcoustID title behind them. `--dry-run` always
+returns the full match, candidates, and warnings for inspection.
 
 # AcoustID preflight
 

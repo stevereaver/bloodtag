@@ -227,28 +227,7 @@ pub fn canonical_from_flac(doc: FlacDoc) -> Canonical {
             set_v(mut c, key, move value)
         }
     }
-    if c.date.is_none() && c.year.is_some() {
-        let  y = c.year.clone()
-        match y {
-            .Some(v) => c.date = .Some(v),
-            .None => (),
-        }
-    }
-    if c.year.is_none() && c.date.is_some() {
-        let  d = c.date.clone()
-        match d {
-            .Some(v) => {
-                let  y: str = ""
-                for ch in v.chars() {
-                    if y.len() >= 4u64 { break }
-                    y.push_char(ch)
-                }
-                if y.len() == 4u64 { c.year = .Some(y) }
-            },
-            .None => (),
-        }
-    }
-    c
+    normalize_date_year(c)
 }
 
 fn pair_value(n: Option<u64>, total: Option<u64>) -> str {

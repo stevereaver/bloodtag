@@ -18,7 +18,9 @@ Parses the file and returns the [response envelope](../contract/response.md)
 with `command: "get"`. The response includes:
 
 - `fields` — canonical metadata (title, artist, album, track/disc numbers,
-  date/year, lyrics, etc.).
+  date/year, lyrics, etc.). Numeric ID3 genre references such as `(31)` are
+  decoded to names, and zero/invalid placeholder years are omitted rather than
+  surfaced as canonical years.
 - `pictures` — picture metadata only (kind, mime_type, description, dimensions);
   image bytes are never emitted.
 - `raw` — summary of raw ID3 frames or FLAC blocks (`id`/`size` pairs).

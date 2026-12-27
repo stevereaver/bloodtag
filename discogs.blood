@@ -651,16 +651,65 @@ pub fn artist_names(rel: DgRelease) -> str {
     join_strs(names, ", ")
 }
 
+fn ascii_digits_only(s: str) -> bool {
+    if s.len == 0u64 { return false }
+    for ch in s.chars() {
+        if ch < 48u32 || ch > 57u32 { return false }
+    }
+    true
+}
+
+/// True for placeholder rip titles such as "Track 08"/"audiotrack 17"
+/// and filename-derived titles still ending in .mp3/.flac.
+pub fn generic_track_title(s: str) -> bool {
+    let t: str = std.text.lower(std.text.trim(s))
+    if t.len == 0u64 { return false }
+    // A title that still carries the audio filename extension is filename
+    // debris rather than reliable tag text.
+    if t.ends_with(".mp3") || t.ends_with(".flac") { return true }
+    let base: str = t.clone()
+    if base.starts_with("audiotrack") {
+        return ascii_digits_only(std.text.trim(base[10u64..base.len].clone()))
+    }
+    if base.starts_with("track") {
+        return ascii_digits_only(std.text.trim(base[5u64..base.len].clone()))
+    }
+    false
+}
+
+fn placeholder_genre_value(s: str) -> bool {
+    let g: str = std.text.lower(std.text.trim(s))
+    g == "other" || g == "unknown" || g == "none"
+}
+
+fn placeholder_date_value(s: str) -> bool {
+    let d: str = std.text.trim(s)
+    d == "0" || d == "0000"
+}
+
+fn optional_placeholder(c: Option<str>, kind: str) -> bool {
+    match c {
+        .Some(v) => {
+            if v.len == 0u64 { return true }
+            if kind == "title" { return generic_track_title(v) }
+            if kind == "genre" { return placeholder_genre_value(v) }
+            if kind == "date" || kind == "year" { return placeholder_date_value(v) }
+            false
+        },
+        .None => true,
+    }
+}
+
 fn field_empty(c: Canonical, name: str) -> bool {
-    if name == "title" { return c.title.is_none() || c.title == .Some("") }
+    if name == "title" { return optional_placeholder(c.title, "title") }
     if name == "artist" { return c.artist.is_none() || c.artist == .Some("") }
     if name == "album" { return c.album.is_none() || c.album == .Some("") }
     if name == "album_artist" { return c.album_artist.is_none() || c.album_artist == .Some("") }
     if name == "composer" { return c.composer.is_none() || c.composer == .Some("") }
     if name == "comment" { return c.comment.is_none() || c.comment == .Some("") }
-    if name == "genre" { return c.genre.is_none() || c.genre == .Some("") }
-    if name == "date" { return c.date.is_none() || c.date == .Some("") }
-    if name == "year" { return c.year.is_none() || c.year == .Some("") }
+    if name == "genre" { return optional_placeholder(c.genre, "genre") }
+    if name == "date" { return optional_placeholder(c.date, "date") }
+    if name == "year" { return optional_placeholder(c.year, "year") }
     if name == "lyrics" { return c.lyrics.is_none() || c.lyrics == .Some("") }
     true
 }
@@ -809,7 +858,7 @@ fn dg_build_patch(c: Canonical, rel: DgRelease, hit: Option<DgTrackHit>, aid: Op
         .None => {
             match aid {
                 .Some(a) => {
-                    if a.title.len > 0u64 && field_empty(c, "title") {
+                    if a.title.len > 0u64 && !generic_track_title(a.title) && field_empty(c, "title") {
                         p.title = .Some(a.title.clone())
                         filled.push("title")
                     }
@@ -1216,7 +1265,7 @@ fn aid_build_patch(c: Canonical, aid: AidInfo) -> (Patch, Vec<str>) {
         p.album = .Some(aid.album.clone())
         filled.push("album")
     }
-    if aid.title.len > 0u64 && field_empty(c, "title") {
+    if aid.title.len > 0u64 && !generic_track_title(aid.title) && field_empty(c, "title") {
         p.title = .Some(aid.title.clone())
         filled.push("title")
     }
@@ -1258,8 +1307,11 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
     let artist: str = opt_str(c.album_artist)
     if artist.len == 0u64 { artist = opt_str(c.artist) }
     let album: str = opt_str(c.album)
-    let title: str = opt_str(c.title)
-    let match_title: str = title.clone()
+    let file_title: str = opt_str(c.title)
+    let file_title_generic: bool = generic_track_title(file_title)
+    let title: str = file_title.clone()
+    let match_title: str = file_title.clone()
+    let has_real_aid_title: bool = false
     let pin: Option<u64> = opts.release_id
     let source: str = "discogs"
     if pin.is_some() { source = "pinned" }
@@ -1270,8 +1322,11 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
             // Compilation album names are retained as metadata fallback, but
             // must not steer the Discogs search toward the compilation.
             if a.album.len > 0u64 && !a.album_is_compilation { album = a.album.clone() }
-            if a.title.len > 0u64 { title = a.title.clone() }
-            if match_title.len == 0u64 { match_title = a.title.clone() }
+            if a.title.len > 0u64 && !generic_track_title(a.title) {
+                title = a.title.clone()
+                if match_title.len == 0u64 || file_title_generic { match_title = a.title.clone() }
+                has_real_aid_title = true
+            }
             if file_s.is_none() { file_s = .Some(a.duration_s) }
             if pin.is_none() {
                 match a.discogs_release_id {
@@ -1290,6 +1345,9 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
     if pin.is_none() && artist.len == 0u64 && album.len == 0u64 && title.len == 0u64 {
         fail AppError { code: "bad_request", message: "file has no artist, album, or title to search Discogs" }
     }
+    // A bare CD-rip title such as "Track 18" is not enough evidence for a
+    // confident text match when no artist or real AcoustID title backs it up.
+    let cap_generic_title: bool = file_title_generic && !has_real_aid_title && artist.len == 0u64
     let query: DgQuery = DgQuery { artist, album, title }
     let cands: Vec<DgCand> = []
     if pin.is_some() {
@@ -1359,19 +1417,25 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
         ranked.push(cands[order[i]].clone())
     }
     let best: DgCand = ranked[0].clone()
-    // Track matching uses the file's own title when present, else the seed title.
-    let want_title: str = if opt_str(c.title).len > 0u64 { opt_str(c.title) } else { match_title }
+    // Track matching uses a real file title when present. Placeholder rip
+    // titles yield to a real AcoustID title instead of forcing a mismatch.
+    let want_title: str = if opt_str(c.title).len > 0u64 && !file_title_generic { opt_str(c.title) } else { match_title }
     let hit: Option<DgTrackHit> = match_release_track(best.release, want_title, file_s)
     let (patch, filled): (Patch, Vec<str>) = dg_build_patch(c, best.release, hit, aid)
+    let final_score: u64 = if cap_generic_title && best.score > 39u64 { 39u64 } else { best.score }
+    let warnings: Vec<str> = []
+    if cap_generic_title {
+        warnings.push("generic placeholder track title without artist; capping Discogs confidence to low")
+    }
     DgLookup {
         release: best.release,
         hit,
         patch,
         filled,
-        confidence: confidence_f64(best.score),
-        confidence_level: confidence_level(best.score),
+        confidence: confidence_f64(final_score),
+        confidence_level: confidence_level(final_score),
         candidates: ranked,
         source,
-        warnings: [],
+        warnings,
     }
 }

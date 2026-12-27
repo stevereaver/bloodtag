@@ -892,3 +892,206 @@ test "dg_lookup keeps compilation metadata only as acoustid fallback" {
         assert lookup.patch.year == .Some("1996")
     }
 }
+
+fn frame23(id: str, text: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push(0u8)
+    body.push_bytes(std.bytes.of_str(text))
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(id))
+    let n: u64 = body.len()
+    out.push(((n >> 24u64) & 255u64).to_u8())
+    out.push(((n >> 16u64) & 255u64).to_u8())
+    out.push(((n >> 8u64) & 255u64).to_u8())
+    out.push((n & 255u64).to_u8())
+    out.push(0u8)
+    out.push(0u8)
+    out.push_bytes(body)
+    out
+}
+
+fn mp3_v23_fixture(year: str, genre: str) -> Vec<u8> {
+    let tag: Vec<u8> = []
+    tag.push_bytes(frame23("TIT2", "Song"))
+    if year.len > 0u64 { tag.push_bytes(frame23("TYER", year)) }
+    if genre.len > 0u64 { tag.push_bytes(frame23("TCON", genre)) }
+    let out: Vec<u8> = []
+    out.push_bytes(b"ID3")
+    out.push(3u8)
+    out.push(0u8)
+    out.push(0u8)
+    push_ss(mut out, tag.len())
+    out.push_bytes(tag)
+    out.push_bytes(b"\xff\xfb\x90\x64AUDIO-DATA")
+    out
+}
+
+test "ID3v2.3 TYER zero is unset and roundtrips without verify mismatch" {
+    let doc: Mp3Doc = parse_mp3(mp3_v23_fixture("0", ""))?
+    assert doc.major == 3u64
+    let c: Canonical = canonical_from_mp3(doc)?
+    assert c.year == .None
+    assert c.date == .None
+    let next: Canonical = derive_fields(c)
+    let doc2: Mp3Doc = apply_patch_mp3(doc, next)
+    let bytes: Vec<u8> = serialize_mp3(doc2, next)?
+    let doc3: Mp3Doc = parse_mp3(bytes)?
+    let got: Canonical = canonical_from_mp3(doc3)?
+    assert canonical_eq(got, next)
+}
+
+test "placeholder years are unset in MP3 and FLAC canonical metadata" {
+    let doc: Mp3Doc = parse_mp3(mp3_v23_fixture("0000", ""))?
+    let c: Canonical = canonical_from_mp3(doc)?
+    assert c.year == .None
+    assert c.date == .None
+    let fields: Vec<VField> = []
+    fields.push(VField { name: "YEAR".clone(), value: "0000".clone() })
+    let fd: FlacDoc = FlacDoc { vendor: "test".clone(), fields, pictures: [], blocks: [], audio: [], unsupported: [], warnings: [] }
+    let fc: Canonical = canonical_from_flac(fd)
+    assert fc.year == .None
+    assert fc.date == .None
+    let bad: Canonical = std.Default.default()
+    bad.year = .Some("20")
+    let fixed: Canonical = derive_fields(bad)
+    assert fixed.year == .None
+}
+
+test "Discogs backfills release year over a zero placeholder year" {
+    let doc: Mp3Doc = parse_mp3(mp3_v23_fixture("0", ""))?
+    let c: Canonical = canonical_from_mp3(doc)?
+    let rel: DgRelease = dg_release_fixture()
+    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, .None, .None)
+    assert p.year == .Some("1975")
+    assert p.date == .Some("1975-09-12")
+    assert filled.contains("year")
+    let direct: Canonical = std.Default.default()
+    direct.year = .Some("0")
+    let (p2, filled2): (Patch, Vec<str>) = dg_build_patch(direct, rel, .None, .None)
+    assert p2.year == .Some("1975")
+    assert filled2.contains("year")
+}
+
+fn padded_mp3_fixture() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..417u64 { out.push(0u8) }
+    out.push_bytes(b"\xff\xfb\x90\x64")
+    for _ in 0..200u64 { out.push(1u8) }
+    out
+}
+
+test "MP3 with 417 leading zero bytes is accepted and duration is parsed" {
+    let data: Vec<u8> = padded_mp3_fixture()
+    let fmt: str = detect_format("padded.mp3", data.view_of())?
+    assert fmt == "mp3"
+    let doc: Mp3Doc = parse_mp3(data)?
+    assert !doc.has_tag
+    assert doc.audio.len() == 621u64
+    let dur: f64 = mp3_duration_seconds(doc.audio.view_of()).get()?
+    assert dur > 0.012
+    assert dur < 0.014
+}
+
+test "all-zero and text MP3 inputs remain unsupported" {
+    let zeros: Vec<u8> = []
+    for _ in 0..300u64 { zeros.push(0u8) }
+    let zcode: str = try {
+        let _z: TagOk = inspect_bytes("zero.mp3", zeros, "get")?
+        ""
+    } catch {
+        e => e.code.clone(),
+    }
+    assert zcode == "unsupported"
+    let tcode: str = try {
+        let _t: TagOk = inspect_bytes("text.mp3", b"this is not an mp3".to_vec(), "get")?
+        ""
+    } catch {
+        e => e.code.clone(),
+    }
+    assert tcode == "unsupported"
+}
+
+test "TCON numeric ID3 genre references decode to names" {
+    assert decode_id3_genre("(31)") == "Trance"
+    assert decode_id3_genre("(17)Alt Rock") == "Alt Rock"
+    let doc: Mp3Doc = parse_mp3(mp3_v23_fixture("", "(31)"))?
+    let c: Canonical = canonical_from_mp3(doc)?
+    assert c.genre == .Some("Trance")
+    let doc2: Mp3Doc = parse_mp3(mp3_v23_fixture("", "(17)Alt Rock"))?
+    let c2: Canonical = canonical_from_mp3(doc2)?
+    assert c2.genre == .Some("Alt Rock")
+}
+
+test "Discogs replaces placeholder genre values" {
+    let c: Canonical = std.Default.default()
+    c.genre = .Some("Other")
+    let rel: DgRelease = dg_release_fixture()
+    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, .None, .None)
+    assert p.genre == .Some("Progressive Rock")
+    assert filled.contains("genre")
+    assert generic_track_title("Track 08")
+    assert generic_track_title("audiotrack 17.mp3")
+    assert generic_track_title("TRACK18.flac")
+    assert generic_track_title("03 - Filename Title.mp3")
+    assert !generic_track_title("Trackside 18")
+}
+
+test "dg_lookup caps a generic track title without artist or AcoustID" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&track=Track+18" }, 200, "{\"results\":[{\"id\":65,\"type\":\"release\",\"title\":\"Australian Decimal Currency Board - Decimal Currency\",\"year\":\"1965\"}]}")
+        http.ClientStubCtrl.on_get("/releases/65", 200, "{\"id\":65,\"title\":\"Decimal Currency\",\"artists\":[{\"name\":\"Australian Decimal Currency Board\"}],\"released\":\"1965-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Track 18\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/65\"}")
+        let c: Canonical = std.Default.default()
+        c.title = .Some("Track 18")
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.confidence_level == "low"
+        assert lookup.confidence <= 39.0
+        assert lookup.warnings.len() == 1u64
+        assert discogs_unsafe(lookup, "Track 18")
+    }
+}
+
+test "dg_lookup uses AcoustID title instead of a generic rip title" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Real+Artist&track=Real+Song" }, 200, "{\"results\":[{\"id\":80,\"type\":\"release\",\"title\":\"Real Artist - Real Song\",\"year\":\"1994\"}]}")
+        http.ClientStubCtrl.on_get("/releases/80", 200, "{\"id\":80,\"title\":\"Real Song\",\"artists\":[{\"name\":\"Real Artist\"}],\"released\":\"1994-01-01\",\"tracklist\":[{\"position\":\"A1\",\"title\":\"Real Song\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/80\"}")
+        let c: Canonical = std.Default.default()
+        c.title = .Some("Track 08")
+        let aid: AidInfo = AidInfo {
+            artist: "Real Artist".clone(),
+            title: "Real Song".clone(),
+            album: "".clone(),
+            album_is_compilation: false,
+            date: "1994".clone(),
+            duration_s: 240.0,
+            score: 0.95,
+            discogs_release_id: .None,
+        }
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .Some(aid) }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.confidence_level != "low"
+        match lookup.hit {
+            .Some(h) => assert h.title == "Real Song",
+            .None => assert false,
+        }
+        assert lookup.patch.title == .Some("Real Song")
+        assert lookup.filled.contains("title")
+    }
+}
+
+test "MP3 with leading zero bytes before ID3 is accepted" {
+    let data: Vec<u8> = []
+    for _ in 0..29u64 { data.push(0u8) }
+    data.push_bytes(mp3_fixture())
+    assert detect_format("padded-id3.mp3", data.view_of())? == "mp3"
+    let doc: Mp3Doc = parse_mp3(data)?
+    assert doc.has_tag
+    assert doc.major == 4u64
+    assert doc.audio.len() == 29u64 + 14u64
+    assert doc.audio[0u64] == 0u8
+    assert doc.audio[29u64] == 255u8
+    let c: Canonical = canonical_from_mp3(doc)?
+    assert c.title == .Some("Song")
+}

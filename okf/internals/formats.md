@@ -29,11 +29,23 @@ sources:
 - Unrecognized three-character ID3v2.2 frames cannot be represented in a v2.4
   tag. They are reported in `unsupported` on read, dropped on upgrade rather
   than emitted as corrupt three-byte frame IDs, and called out in `warnings`.
+- MP3 detection and duration parsing scan past up to 64 KiB of leading zero
+  padding before an `ID3` header or a valid MPEG frame sync (including valid
+  layer/bitrate bits). Files that are entirely zero padding, or non-MP3 text,
+  remain `unsupported`.
+- Numeric ID3 genre references in `TCON` are decoded with the standard
+  ID3v1/Winamp table (0..191): bare `(31)` becomes `Trance`, while an explicit
+  trailing refinement such as `(17)Alt Rock` wins and becomes `Alt Rock`.
+- Placeholder zero years/dates (`TYER`/`TDRC` values `"0"` or `"0000"`) are
+  treated as unset. `year` is populated only for a valid four-digit non-zero
+  year so it can roundtrip through the normalized `TDRC` output.
 
 # FLAC
 
 - `STREAMINFO`, padding, seektable, application, cuesheet, and reserved blocks
-  are preserved; Vorbis comment and picture blocks are rewritten.
+  are preserved; Vorbis comment and picture blocks are rewritten. FLAC `YEAR`
+  and `DATE` values of `"0"`/`"0000"` are treated as unset with the same
+  four-digit non-zero year roundtrip rule as MP3.
 
 # Write pipeline
 

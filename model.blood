@@ -53,6 +53,59 @@ impl std.Default for Canonical {
     }
 }
 
+/// True for placeholder zero dates/years found in real-world tags.
+pub fn placeholder_year_value(s: str) -> bool {
+    s == "0" || s == "0000"
+}
+
+/// True only for a four-digit, non-zero year that can roundtrip through TDRC/ID3v1.
+pub fn valid_year_value(s: str) -> bool {
+    if s.len != 4u64 || placeholder_year_value(s) { return false }
+    for ch in s.chars() {
+        if ch < 48u32 || ch > 57u32 { return false }
+    }
+    true
+}
+
+fn first_four_chars(s: str) -> str {
+    let out: str = ""
+    for ch in s.chars() {
+        if out.len() >= 4u64 { break }
+        out.push_char(ch)
+    }
+    out
+}
+
+/// Normalizes date/year consistency and drops zero/invalid placeholder years.
+/// A year is populated only when it is a valid four-digit non-zero year.
+pub fn normalize_date_year(move c: Canonical) -> Canonical {
+    match c.date.clone() {
+        .Some(d) => {
+            if placeholder_year_value(d) { c.date = .None }
+        },
+        .None => (),
+    }
+    match c.year.clone() {
+        .Some(y) => {
+            if !valid_year_value(y) { c.year = .None }
+        },
+        .None => (),
+    }
+    if c.date.is_none() && c.year.is_some() {
+        c.date = c.year.clone()
+    }
+    if c.year.is_none() && c.date.is_some() {
+        match c.date.clone() {
+            .Some(d) => {
+                let y: str = first_four_chars(d)
+                if valid_year_value(y) { c.year = .Some(y) }
+            },
+            .None => (),
+        }
+    }
+    c
+}
+
 /// A picture supplied by a JSON patch. Exactly one of `data_base64` or `path` is required.
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)

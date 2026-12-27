@@ -51,10 +51,7 @@ fn detect_format(path: str, data: [u8]) -> str fails { AppError } {
     if data.len() >= 4u64 && data[0u64] == 102u8 && data[1u64] == 76u8 && data[2u64] == 65u64 && data[3u64] == 67u64 {
         return "flac"
     }
-    if data.len() >= 3u64 && data[0u64] == 73u8 && data[1u64] == 68u8 && data[2u64] == 51u8 {
-        return "mp3"
-    }
-    if data.len() >= 2u64 && data[0u64] == 255u8 && data[1u64] & 224u8 == 224u8 {
+    if mp3_stream_start(data).is_some() {
         return "mp3"
     }
     if path.ends_with(".mp3") && data.len() == 128u64 && data[0u64] == 84u8 && data[1u64] == 65u8 && data[2u64] == 71u8 {
@@ -239,24 +236,7 @@ fn cmd_inspect(file: str, command: str) -> u8 needs { std.sys.Fs, std.sys.Stdio 
 
 /// Mirrors parser date/year derivation so post-write verification compares like with like.
 fn derive_fields(move c: Canonical) -> Canonical {
-    if c.date.is_none() && c.year.is_some() {
-        c.date = c.year.clone()
-    }
-    if c.year.is_none() && c.date.is_some() {
-        let d = c.date.clone()
-        match d {
-            .Some(v) => {
-                let y: str = ""
-                for ch in v.chars() {
-                    if y.len() >= 4u64 { break }
-                    y.push_char(ch)
-                }
-                if y.len() == 4u64 { c.year = .Some(y) }
-            },
-            .None => (),
-        }
-    }
-    c
+    normalize_date_year(c)
 }
 
 struct Prep {

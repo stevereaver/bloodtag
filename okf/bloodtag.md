@@ -55,5 +55,7 @@ developed against `blood` 0.0.24 on Windows x86_64; the package entry point is
   rename, then a re-parse verification (exit 4 on mismatch). `--dry-run`,
   `--force`, and `--no-backup` modify this. MP3 output is ID3v2.4 UTF-8;
   ID3v2.2 input is read/upgraded, with unmappable three-character frames
-  dropped only after being reported. See
-  [Audio formats and safety](internals/formats.md).
+  dropped only after being reported. MP3 parsing accepts up to 64 KiB of
+  leading zero padding before an ID3/MPEG sync, decodes numeric ID3 genre
+  references, and normalizes zero/invalid years away rather than failing
+  verification. See [Audio formats and safety](internals/formats.md).

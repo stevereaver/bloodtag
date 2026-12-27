@@ -59,7 +59,9 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
 - Omitted fields are unchanged; JSON `null` == omitted — use `clear` to delete.
 - Unknown fields are rejected. `pictures` replaces the whole list; each entry
   needs exactly one of `data_base64` or `path` and an `image/*` `mime_type`.
-- `date`/`year` are kept consistent automatically.
+- `date`/`year` are kept consistent automatically. Placeholder zero values
+  (`"0"`, `"0000"`) are treated as unset; `year` is populated only for a valid
+  four-digit non-zero year so it roundtrips through `TDRC`/ID3v1.
 
 ## Batch manifest
 
@@ -87,7 +89,10 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
 ## Discogs backfill
 
 `bloodtag discogs FILE` (and `"discogs": true` batch items) look up the release
-on Discogs and fill empty canonical fields:
+on Discogs and fill empty canonical fields. Placeholder values count as empty:
+genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), zero date/year
+`"0"`/`"0000"`, generic CD-rip titles such as `Track 08` or
+`audiotrack 17`, and any title still ending in `.mp3` or `.flac`:
 
 - Search: `album_artist`/`artist` + `album`, else `artist` + `track` (title).
   Candidate discovery is a rate-gated fallback ladder for vinyl/12-inch singles:
@@ -103,7 +108,13 @@ on Discogs and fill empty canonical fields:
   year use the smaller `duration_diff_s`.
 - Matching is punctuation-insensitive (`"Damn It"` ≈ `"Damn' It"`), preserves
   mix descriptors (`(Fly Version)`), strips ` (N)` artist suffixes, and only
-  writes `disc_number`/`disc_total` on multi-disc releases.
+  writes `disc_number`/`disc_total` on multi-disc releases. ID3 numeric genre
+  references in `TCON` (`(31)`, `(17)Rock`) are decoded through the standard
+  ID3v1/Winamp table; an explicit trailing refinement wins.
+- Generic `Track NN`/`audiotrack NN` titles are unsafe evidence by themselves:
+  with no artist and no real AcoustID title, confidence is capped low so the
+  match cannot auto-write. With a real AcoustID title, use that title for the
+  tracklist match and backfill instead of the placeholder.
 - **Release pinning:** `--release-id ID` / `"discogs_release_id"` fetches
   `/releases/{id}` directly — use it to pick a lower-ranked `candidates` entry.
 - **Confidence guard:** unless `--dry-run`/`--force`, `track: null` (with a
@@ -155,6 +166,9 @@ on Discogs and fill empty canonical fields:
   byte-for-byte; FLAC non-comment blocks are preserved. ID3v2.2 is read and
   upgraded on write: unmappable three-character frames are listed in
   `unsupported`, dropped rather than emitted corruptly, and warned about.
+- MP3 detection/duration parsing scan past up to 64 KiB of leading zero
+  padding before an `ID3` header or valid MPEG frame sync. All-zero files and
+  non-MP3 text inputs still error `unsupported`.
 - Rejected rather than rewritten: ID3v2 extended headers, unsynchronisation,
   compressed/encrypted frames. Non-MP3/FLAC inputs error `unsupported`.
 - Output MP3 tags normalize to ID3v2.4 UTF-8 (including v2.2/v2.3 upgrades;

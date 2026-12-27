@@ -44,7 +44,11 @@ generate a personal access token) rather than guessing.
 - `"discogs_release_id"` / `--release-id` pins a release and skips the
   search; use it after inspecting `candidates` in a dry run.
 - Unless `--dry-run`/`--force`, a `track: null` match (with a known title) or
-  `confidence_level: "low"` fails with `code: "unsafe"` (exit 3).
+  `confidence_level: "low"` fails with `code: "unsafe"` (exit 3). A generic
+  `Track NN`/`audiotrack NN` title with no artist and no real AcoustID title is
+  capped to low confidence, so coincidental tracks literally named `Track NN`
+  cannot auto-write. When AcoustID supplies a real title, that title is used
+  for the tracklist match and title backfill instead of the placeholder.
 - `--acoustid` / `"acoustid": true` runs an fpcalc + AcoustID preflight that
   can pin or seed the Discogs match (`source: "acoustid+discogs"`) or fill
   empty fields directly (`source: "acoustid"`). Non-compilation releasegroups
@@ -69,7 +73,10 @@ generate a personal access token) rather than guessing.
 
 - **Empty fields only.** The lookup never overwrites existing values; in batch
   items the explicit `patch` is applied after the lookup fill, so the patch
-  wins on conflicts.
+  wins on conflicts. Placeholders count as empty for backfill: genre
+  `"Other"`/`"Unknown"`/`"None"` (case-insensitive), zero date/year
+  `"0"`/`"0000"`, generic CD-rip titles such as `Track 08`, and any title
+  still ending in `.mp3` or `.flac`.
 - **Rate limit.** Calls are spaced ≥ `interval_ms` (default 1100 ms; Discogs
   allows 60 req/min). A successful file usually costs one search plus up to
   five release fetches; fallback passes can add rate-gated searches/fetches.

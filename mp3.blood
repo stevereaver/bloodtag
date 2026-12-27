@@ -21,6 +21,31 @@ pub struct Mp3Doc {
 
 const CANONICAL_TEXT: [str; 9] = ["TIT2", "TPE1", "TALB", "TPE2", "TCOM", "TCON", "TRCK", "TPOS", "TDRC"]
 const LEGACY_YEAR: str = "TYER"
+const MP3_ZERO_PAD_SCAN_LIMIT: u64 = 65536u64
+
+/// Complete ID3v1/Winamp numeric genre table (indices 0..191), also referenced by ID3v2 TCON.
+const ID3_GENRES: [str; 192] = [
+    "Blues", "Classic Rock", "Country", "Dance", "Disco", "Funk", "Grunge", "Hip-Hop", "Jazz", "Metal",
+    "New Age", "Oldies", "Other", "Pop", "R&B", "Rap", "Reggae", "Rock", "Techno", "Industrial",
+    "Alternative", "Ska", "Death Metal", "Pranks", "Soundtrack", "Euro-Techno", "Ambient", "Trip-Hop", "Vocal", "Jazz+Funk",
+    "Fusion", "Trance", "Classical", "Instrumental", "Acid", "House", "Game", "Sound Clip", "Gospel", "Noise",
+    "Alt. Rock", "Bass", "Soul", "Punk", "Space", "Meditative", "Instrumental Pop", "Instrumental Rock", "Ethnic", "Gothic",
+    "Darkwave", "Techno-Industrial", "Electronic", "Pop-Folk", "Eurodance", "Dream", "Southern Rock", "Comedy", "Cult", "Gangsta Rap",
+    "Top 40", "Christian Rap", "Pop/Funk", "Jungle", "Native American", "Cabaret", "New Wave", "Psychedelic", "Rave", "Showtunes",
+    "Trailer", "Lo-Fi", "Tribal", "Acid Punk", "Acid Jazz", "Polka", "Retro", "Musical", "Rock & Roll", "Hard Rock",
+    "Folk", "Folk-Rock", "National Folk", "Swing", "Fast-Fusion", "Bebop", "Latin", "Revival", "Celtic", "Bluegrass",
+    "Avantgarde", "Gothic Rock", "Progressive Rock", "Psychedelic Rock", "Symphonic Rock", "Slow Rock", "Big Band", "Chorus", "Easy Listening", "Acoustic",
+    "Humour", "Speech", "Chanson", "Opera", "Chamber Music", "Sonata", "Symphony", "Booty Bass", "Primus", "Porn Groove",
+    "Satire", "Slow Jam", "Club", "Tango", "Samba", "Folklore", "Ballad", "Power Ballad", "Rhythmic Soul", "Freestyle",
+    "Duet", "Punk Rock", "Drum Solo", "A Cappella", "Euro-House", "Dance Hall", "Goa", "Drum & Bass", "Club-House", "Hardcore",
+    "Terror", "Indie", "BritPop", "Afro-Punk", "Polsk Punk", "Beat", "Christian Gangsta Rap", "Heavy Metal", "Black Metal", "Crossover",
+    "Contemporary Christian", "Christian Rock", "Merengue", "Salsa", "Thrash Metal", "Anime", "JPop", "Synthpop", "Abstract", "Art Rock",
+    "Baroque", "Bhangra", "Big Beat", "Breakbeat", "Chillout", "Downtempo", "Dub", "EBM", "Eclectic", "Electro",
+    "Electroclash", "Emo", "Experimental", "Garage", "Global", "IDM", "Illbient", "Industro-Goth", "Jam Band", "Krautrock",
+    "Leftfield", "Lounge", "Math Rock", "New Romantic", "Nu-Breakz", "Post-Punk", "Post-Rock", "Psytrance", "Shoegaze", "Space Rock",
+    "Trop Rock", "World Music", "Neoclassical", "Audiobook", "Audio Theatre", "Neue Deutsche Welle", "Podcast", "Indie Rock", "G-Funk", "Dubstep",
+    "Garage Rock", "Psybient"
+]
 
 fn is_canonical_id(id: str) -> bool {
     for x in CANONICAL_TEXT {
@@ -97,15 +122,53 @@ fn pic_to_apic_body(move pic: Vec<u8>) -> Vec<u8> fails { AppError, std.Malforme
     w.into_vec()
 }
 
+/// Finds the first non-zero byte when it starts an ID3v2 tag or a valid MPEG
+/// frame, scanning at most 64 KiB of leading zero padding. Any other non-zero
+/// leading byte is not an MP3 stream.
+pub fn mp3_stream_start(d: [u8]) -> Option<u64> {
+    loop (p: u64 = 0u64) {
+        if p > MP3_ZERO_PAD_SCAN_LIMIT || p >= d.len { break .None }
+        if d[p] == 0u8 { continue(p + 1u64) }
+        let is_id3: bool = p + 3u64 <= d.len && d[p] == 73u8 && d[p + 1u64] == 68u8 && d[p + 2u64] == 51u8
+        if is_id3 || mpeg_header_at(d, p).is_some() {
+            break .Some(p)
+        }
+        break .None
+    }
+}
+
+fn id3_header_at(d: [u8], at: u64) -> bool {
+    at + 3u64 <= d.len && d[at] == 73u8 && d[at + 1u64] == 68u8 && d[at + 2u64] == 51u8
+}
+
 /// Parses an MP3 file. Files without ID3v2 are accepted so `set` can prepend a tag.
 pub fn parse_mp3(move data: Vec<u8>) -> Mp3Doc fails { AppError, std.Malformed } {
     let (body, v1) = split_id3v1(move data)
-    if body.len() < 10u64 || body[0u64] != 73u8 || body[1u64] != 68u8 || body[2u64] != 51u8 {
-        let v1_only: bool = body.len() == 0u64 && v1.is_some()
-        if !v1_only && (body.len() < 2u64 || body[0u64] != 255u8 || body[1u64] & 224u8 != 224u8) {
+    let start: u64 = match mp3_stream_start(body.view_of()) {
+        .Some(p) => p,
+        .None => {
+            let v1_only: bool = body.len() == 0u64 && v1.is_some()
+            if v1_only {
+                return Mp3Doc { has_tag: false, major: 0u64, flags: 0u64, frames: [], audio: body, id3v1: v1, unsupported: [], warnings: [] }
+            }
             fail AppError { code: "unsupported", message: "not an MP3 stream" }
-        }
+        },
+    }
+    if start > 0u64 && id3_header_at(body.view_of(), start) {
+        let shifted: Vec<u8> = body[start..body.len()].to_vec()
+        let doc: Mp3Doc = parse_mp3(move shifted)?
+        let padded_audio: Vec<u8> = []
+        for _ in 0..start { padded_audio.push(0u8) }
+        padded_audio.push_bytes(doc.audio)
+        doc.audio = padded_audio
+        doc.id3v1 = v1
+        return doc
+    }
+    if !id3_header_at(body.view_of(), start) {
         return Mp3Doc { has_tag: false, major: 0u64, flags: 0u64, frames: [], audio: body, id3v1: v1, unsupported: [], warnings: [] }
+    }
+    if body.len() < start + 10u64 {
+        fail AppError { code: "unsupported", message: "truncated MP3/ID3v2 header" }
     }
     let major: u64 = body[3u64].to_u64()
     if major != 2u64 && major != 3u64 && major != 4u64 {
@@ -198,13 +261,62 @@ pub fn parse_mp3(move data: Vec<u8>) -> Mp3Doc fails { AppError, std.Malformed }
     }
 }
 
+fn ascii_digits_value(s: str) -> Option<u64> {
+    if s.len == 0u64 { return .None }
+    let n: u64 = 0u64
+    for ch in s.chars() {
+        if ch < 48u32 || ch > 57u32 { return .None }
+        n = n * 10u64 + (ch.to_u64() - 48u64)
+        if n > 1000000u64 { return .None }
+    }
+    .Some(n)
+}
+
+/// Decodes ID3 numeric genre references in TCON. A trailing refinement wins:
+/// "(17)Alt Rock" becomes "Alt Rock", while bare "(31)" becomes "Trance".
+fn decode_id3_genre(text: str) -> str {
+    let t: str = std.text.trim(text)
+    if t.len == 0u64 { return t }
+    if t.byte(0u64) == 40u8 {
+        let close: u64 = 0u64
+        let found: bool = false
+        for i in 1u64..t.len {
+            if t.byte(i) == 41u8 {
+                close = i
+                found = true
+                break
+            }
+        }
+        if found && close > 1u64 {
+            let digits: str = t[1u64..close].clone()
+            match ascii_digits_value(digits) {
+                .Some(n) => {
+                    if n <= 191u64 {
+                        let trailing: str = std.text.trim(t[close + 1u64..t.len].clone())
+                        if trailing.len > 0u64 { return trailing }
+                        return ID3_GENRES[n]
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    match ascii_digits_value(t.clone()) {
+        .Some(n) => {
+            if n <= 191u64 { return ID3_GENRES[n] }
+        },
+        .None => (),
+    }
+    t
+}
+
 fn set_text(mut c: Canonical, id: str, move value: str) {
     if id == "TIT2" { c.title = .Some(value) }
     else if id == "TPE1" { c.artist = .Some(value) }
     else if id == "TALB" { c.album = .Some(value) }
     else if id == "TPE2" { c.album_artist = .Some(value) }
     else if id == "TCOM" { c.composer = .Some(value) }
-    else if id == "TCON" { c.genre = .Some(value) }
+    else if id == "TCON" { c.genre = .Some(decode_id3_genre(value)) }
     else if id == LEGACY_YEAR { c.year = .Some(value) }
     else if id == "TDRC" { c.date = .Some(value) }
 }
@@ -291,28 +403,7 @@ pub fn canonical_from_mp3(doc: Mp3Doc) -> Canonical fails { std.Malformed, AppEr
             }
         }
     }
-    if c.date.is_none() && c.year.is_some() {
-        let y = c.year
-        match y {
-            .Some(v) => c.date = .Some(v.clone()),
-            .None => (),
-        }
-    }
-    if c.year.is_none() && c.date.is_some() {
-        let d = c.date
-        match d {
-            .Some(v) => {
-                let y: str = ""
-                for ch in v.chars() {
-                    if y.len() >= 4u64 { break }
-                    y.push_char(ch)
-                }
-                if y.len() == 4u64 { c.year = .Some(y) }
-            },
-            .None => (),
-        }
-    }
-    c
+    normalize_date_year(c)
 }
 
 fn text_frame(id: str, text: str) -> Mp3Frame {
@@ -573,10 +664,8 @@ pub fn mpeg_header_at(d: [u8], at: u64) -> Option<MpegHeader> {
 
 /// Finds the first valid MPEG frame header in `d`, returning its offset.
 fn first_mpeg_frame(d: [u8]) -> Option<u64> {
-    let limit: u64 = if d.len > 65536u64 { 65536u64 } else { d.len }
-    let i: u64 = 0u64
-    loop (p: u64 = i) {
-        if p + 4u64 > limit { break .None }
+    loop (p: u64 = 0u64) {
+        if p > MP3_ZERO_PAD_SCAN_LIMIT || p + 4u64 > d.len { break .None }
         if mpeg_header_at(d, p).is_some() { break .Some(p) } else { continue(p + 1u64) }
     }
 }
@@ -622,6 +711,7 @@ pub fn mp3_duration_seconds(audio: [u8]) -> Option<f64> {
             }
         }
     }
-    if h.bitrate_kbps == 0u64 || audio.len < 100u64 { return .None }
-    .Some(audio.len.to_f64() * 8.0 / (h.bitrate_kbps.to_f64() * 1000.0))
+    let audio_bytes: u64 = audio.len - at
+    if h.bitrate_kbps == 0u64 || audio_bytes < 100u64 { return .None }
+    .Some(audio_bytes.to_f64() * 8.0 / (h.bitrate_kbps.to_f64() * 1000.0))
 }
