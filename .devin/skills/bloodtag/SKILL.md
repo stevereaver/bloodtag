@@ -1,0 +1,125 @@
+---
+name: bloodtag
+description: Inspect, validate, patch, and Discogs-backfill metadata on MP3 (ID3v2.3/v2.4) and FLAC (Vorbis comments) audio files using the bloodtag CLI in this repository. Use when a user asks to read, fix, normalize, batch-edit, or backfill tags on audio files.
+---
+
+# bloodtag
+
+`bloodtag` is a Windows CLI (written in Blood) for AI agents to inspect, validate,
+and edit metadata on MP3 and FLAC files. Every command prints exactly one JSON
+object on stdout; diagnostics go to stderr. Exit codes: `0` ok, `1`
+operational/IO, `2` bad JSON/request, `3` unsupported/unsafe, `4`
+post-write verification failed.
+
+## Build / locate the binary
+
+The repo builds `bloodtag.exe` at the package root (`blood build`, needs
+`BLOOD_CC=%LOCALAPPDATA%\llvm\clang+llvm-21.1.8-x86_64-pc-windows-msvc\bin\clang.exe`
+on this machine). If a stale exe exists, rebuild before relying on new flags.
+Invoke it as `./bloodtag.exe` from the repo root or by absolute path.
+
+## Commands
+
+```
+bloodtag get FILE
+bloodtag validate FILE
+bloodtag set FILE [--dry-run] [--force] [--no-backup]
+bloodtag batch MANIFEST [--dry-run equivalent via manifest flags]
+bloodtag discogs FILE [--token T] [--interval-ms N] [--dry-run] [--force] [--no-backup]
+```
+
+- `get` / `validate` — parse and report canonical `fields`, `pictures` (metadata
+  only, never bytes), `raw` frame/block summary, `unsupported`, `warnings`,
+  `format`, `version`, `id3v1`. `validate` is the preflight check.
+- `set` — reads a **patch JSON object from stdin**, applies it, backs up,
+  writes atomically, re-parses and verifies, returns the resulting metadata.
+- `batch` — reads a manifest JSON file; every operation is validated in memory
+  before any write (all-or-nothing at validation stage).
+- `discogs` — searches the Discogs API for the file's release and fills
+  **empty** fields only; see "Discogs backfill" below.
+
+## Patch object (stdin for `set`, `patch` in batch items)
+
+```json
+{
+  "title": "New Title", "artist": "Artist", "album": "Album",
+  "album_artist": "Album Artist", "composer": "Composer",
+  "comment": "Comment", "genre": "Rock",
+  "track_number": 3, "track_total": 12,
+  "disc_number": 1, "disc_total": 2,
+  "date": "2024-05-01", "year": "2024", "lyrics": "...",
+  "pictures": [ { "type": 3, "mime_type": "image/png", "description": "cover",
+                   "data_base64": "..." } ],
+  "clear": ["comment", "pictures"]
+}
+```
+
+- Omitted fields are unchanged; JSON `null` == omitted — use `clear` to delete.
+- Unknown fields are rejected. `pictures` replaces the whole list; each entry
+  needs exactly one of `data_base64` or `path` and an `image/*` `mime_type`.
+- `date`/`year` are kept consistent automatically.
+
+## Batch manifest
+
+```json
+{
+  "operations": [
+    { "file": "a.mp3", "patch": { "title": "A" } },
+    { "file": "b.flac", "patch": {}, "discogs": true }
+  ],
+  "dry_run": false, "force": false, "no_backup": false,
+  "discogs": { "token": "...", "interval_ms": 1100 }
+}
+```
+
+- `"discogs": true` on an item runs a Discogs lookup during validation; fields it
+  fills that are empty are applied *before* the explicit `patch` (patch wins).
+- `discogs.token` falls back to the `DISCOGS_TOKEN` env var; `interval_ms`
+  defaults to 1100.
+
+## Discogs backfill
+
+`bloodtag discogs FILE` (and `"discogs": true` batch items) look up the release
+on Discogs and fill empty canonical fields:
+
+- Search: `album_artist`/`artist` + `album`, else `artist` + `track` (title).
+  Among `type=release` hits it picks the **earliest `year`** (original pressing).
+- Fills: `artist`, `album_artist`, `album`, `date`/`year` (from `released`),
+  `genre` (from `styles`, fallback `genres`), `comment` (first label catno),
+  `track_number`/`track_total`/`disc_number`/`disc_total` (matched tracklist
+  position by normalized title).
+- **Rate limit:** API calls are spaced ≥ `interval_ms` (default 1100 ms) apart —
+  do not parallelize or shorten this for bulk runs; Discogs allows 60 req/min.
+- **Auth:** `--token`, manifest `discogs.token`, or `DISCOGS_TOKEN`. If the user
+  hasn't supplied a token, ask for one (Discogs → Settings → Developers →
+  generate a personal access token) rather than guessing.
+- Response `discogs` object reports `release_id`, `title`, `artists`,
+  `released`, `uri`, matched `track`/`track_position`, and `filled` (fields
+  actually set). `filled: []` means the lookup matched but nothing was empty.
+
+## Recommended agent workflow
+
+1. `bloodtag validate FILE` (or `get`) to inspect current tags and warnings.
+2. For Discogs backfill: `bloodtag discogs FILE --dry-run` first; check the
+   `discogs` match block (right release? sensible `filled` list?) before writing.
+3. To write: same command without `--dry-run`. Backups are automatic
+   (`<file>.bloodtag-backup`); use `--force`/`--no-backup` only if asked.
+4. For bulk work, generate a batch manifest and run `bloodtag batch
+   manifest.json` — always `"dry_run": true` first on a sample.
+5. Check `ok`/`error.code` in the JSON; do not scrape stderr. On `verify_failed`
+   (exit 4) the file was written but failed re-parse — inspect before retrying.
+
+## Safety semantics (do not bypass)
+
+- Default writes create a sibling backup, then atomic-rename the target.
+- MP3 audio bytes, ID3v1 trailer, and unknown frames are preserved
+  byte-for-byte; FLAC non-comment blocks are preserved.
+- Rejected rather than rewritten: ID3v2 extended headers, unsynchronisation,
+  compressed/encrypted frames. Non-MP3/FLAC inputs error `unsupported`.
+- Output MP3 tags normalize to ID3v2.4 UTF-8.
+
+## Repo layout
+
+`main.blood` CLI/batch pipeline · `discogs.blood` Discogs client + matching ·
+`model.blood` types · `mp3.blood`/`flac.blood` parsers · `tags.blood` patch
+logic · `bloodtag_tests.blood` tests · `schemas/` JSON Schemas for the contract.
