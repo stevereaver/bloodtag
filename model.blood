@@ -151,6 +151,9 @@ pub struct BatchItem {
     pub discogs_release_id: Option<u64> = .None,
     /// When true, runs the optional AcoustID/fpcalc preflight before Discogs matching.
     pub acoustid: Option<bool> = .None,
+    /// Enables/disables the configured secondary recognizer fallback for this item.
+    /// Omitted means enabled whenever the top-level recognizer command is configured.
+    pub recognizer: Option<bool> = .None,
 }
 
 /// Discogs settings for a batch manifest.
@@ -175,6 +178,16 @@ pub struct AcoustIdOpts {
     pub min_score: Option<f64> = .None,
 }
 
+/// Secondary audio recognizer settings for a batch manifest.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RecognizerOpts {
+    /// Executable or script launcher to run as `<cmd> [args...] <FILE>`.
+    pub cmd: str,
+    /// Optional arguments inserted before the audio file path.
+    pub args: Vec<str> = [],
+}
+
 /// A batch manifest: `{ "operations": [ { "file": "...", "patch": { ... } } ] }`.
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
@@ -185,6 +198,7 @@ pub struct BatchManifest {
     pub no_backup: Option<bool> = .None,
     pub discogs: Option<DiscogsOpts> = .None,
     pub acoustid: Option<AcoustIdOpts> = .None,
+    pub recognizer: Option<RecognizerOpts> = .None,
 }
 
 /// Scalar canonical fields for JSON responses (pictures are reported separately).
@@ -256,7 +270,8 @@ pub struct DiscogsMatch {
     pub confidence_level: str = "low",
     /// Top ranked candidates considered, best first.
     pub candidates: Vec<DiscogsCandidate> = [],
-    /// Where the match came from: "discogs", "acoustid+discogs", "acoustid", or "pinned".
+    /// Where the match came from: "discogs", "acoustid+discogs", "acoustid",
+    /// "recognizer+discogs", "recognizer", or "pinned".
     pub source: str = "discogs",
 }
 

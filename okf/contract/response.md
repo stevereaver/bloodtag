@@ -65,6 +65,8 @@ with one per-file response per operation.
 - `discogs` — present on `discogs` commands and batch items with
   `"discogs": true`; includes `release_id`, `title`, `artists`, `released`,
   `uri`, matched `track`/`track_position`, `filled`, `confidence`,
-  `confidence_level`, `source`, and ranked `candidates`. See
+  `confidence_level`, `source` (`"discogs"`, `"acoustid+discogs"`,
+  `"acoustid"`, `"recognizer+discogs"`, `"recognizer"`, or `"pinned"`), and
+  ranked `candidates`. See
   [bloodtag discogs](../commands/discogs.md).
 - `backup` — path of the sibling backup created for the write, when any.

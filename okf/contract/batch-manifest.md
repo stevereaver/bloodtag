@@ -23,13 +23,14 @@ sources:
   "operations": [
     { "file": "a.mp3", "patch": { "title": "A" } },
     { "file": "b.flac", "patch": {}, "discogs": true,
-      "discogs_release_id": 12345, "acoustid": true }
+      "discogs_release_id": 12345, "acoustid": true, "recognizer": true }
   ],
   "dry_run": false,
   "force": false,
   "no_backup": false,
   "discogs": { "token": "...", "interval_ms": 1100 },
-  "acoustid": { "api_key": "...", "fpcalc": "fpcalc", "min_score": 0.8 }
+  "acoustid": { "api_key": "...", "fpcalc": "fpcalc", "min_score": 0.8 },
+  "recognizer": { "cmd": "python", "args": ["tools/shazam_recognizer.py"] }
 }
 ```
 
@@ -53,6 +54,13 @@ sources:
   PATH).
 - `acoustid.min_score` — minimum AcoustID recording score for a confident
   match (default 0.80).
+- `recognizer` — optional per-item boolean. When top-level `recognizer.cmd`
+  is configured, the fallback is enabled by default whenever AcoustID is
+  absent, misses, or conflicts; `false` opts the item out and `true` requests
+  it explicitly.
+- `recognizer.cmd` / `recognizer.args` — top-level secondary recognizer hook,
+  run as `<cmd> [args...] <FILE>` with a 60 second timeout. It must print the
+  recognizer JSON contract documented by [bloodtag discogs](../commands/discogs.md).
 
 # Ordering guarantee
 

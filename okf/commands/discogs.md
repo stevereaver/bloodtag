@@ -2,7 +2,7 @@
 type: CLI Command
 title: bloodtag discogs
 description: Search the Discogs API for the file's release, score candidate releases, and fill empty canonical fields from the best match. Never overwrites existing values.
-tags: [command, write, discogs, backfill, acoustid]
+tags: [command, write, discogs, backfill, acoustid, recognizer]
 generated: { by: devin/swe-2-flash, at: "2026-12-27T07:35:00Z" }
 ---
 
@@ -11,7 +11,7 @@ generated: { by: devin/swe-2-flash, at: "2026-12-27T07:35:00Z" }
 ```
 bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
                      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]
-                     [--dry-run] [--force] [--no-backup]
+                     [--recognizer-cmd CMD] [--dry-run] [--force] [--no-backup]
 ```
 
 Supports the same write flags as [set](set.md). The Discogs token comes from
@@ -80,7 +80,7 @@ track/duration and filling only empty fields. Use it after inspecting
 
 The response's `discogs` object includes `confidence` (0–100),
 `confidence_level` (`"high"`/`"medium"`/`"low"`), `source`
-(`"discogs"`/`"acoustid+discogs"`/`"acoustid"`/`"pinned"`), and `candidates`
+(`"discogs"`/`"acoustid+discogs"`/`"acoustid"`/`"recognizer+discogs"`/`"recognizer"`/`"pinned"`), and `candidates`
 — the ranked releases considered. Unless `--dry-run` or `--force` is given,
 a match with `track: null` (when a title was provided) or
 `confidence_level: "low"` fails with `code: "unsafe"` (exit 3) rather than
@@ -92,8 +92,11 @@ returns the full match, candidates, and warnings for inspection.
 
 `--acoustid` runs an optional audio-fingerprint preflight before the Discogs
 match: `fpcalc -json FILE` (Chromaprint; install it or pass `--fpcalc PATH`),
-then `api.acoustid.org/v2/lookup` (≤3 req/s), picking the best recording
-above `--min-score` (default 0.80). A confident hit prefers a non-compilation
+then `api.acoustid.org/v2/lookup` (<=3 req/s) with recording sources and
+durations requested. All recordings on results above `--min-score` (default
+0.80) are ranked using linkage `sources`, recording-duration proximity to the
+`fpcalc` duration, and agreement with non-placeholder existing/patch artist or
+title hints. A confident non-conflicting hit prefers a non-compilation
 releasegroup, can pin the Discogs release through the MusicBrainz release's
 `url-rels`, or seeds the search with verified artist/title/album/duration
 (`source: "acoustid+discogs"`). If the only releasegroup is a compilation,
@@ -102,9 +105,35 @@ seed so the original single/album pressing (and year) can be found; the
 compilation metadata is retained only as a fallback when Discogs finds
 nothing. With no Discogs match at all, empty fields may be filled from
 AcoustID metadata (`source: "acoustid"`). No confident AcoustID hit falls
-back to the plain text search with a warning. The API key comes from
+back to the text search with a warning. The API key comes from
 `--acoustid-key`, `ACOUSTID_API_KEY`, or `"acoustid": { "api_key": ... }` in
 a batch manifest.
+
+If distinct recordings attached to the matched fingerprint disagree on both
+normalized artist and normalized title -- for example `AC/DC - Big Balls` vs
+`Tia Carrere - Ballroom Blitz` -- bloodtag reports
+`acoustid: conflicting recordings on fingerprint (...)`, skips the
+MusicBrainz-to-Discogs pin, caps confidence low, and the unsafe guard refuses
+non-dry-run writes unless `--force` is used. Multiple rows for the same
+normalized artist/title are duplicate album/single evidence, not a conflict.
+
+# Secondary recognizer fallback
+
+`--recognizer-cmd CMD` runs `CMD FILE` with a 60 second timeout when AcoustID
+is not requested, has no confident match, or is conflicting. Batch manifests
+use top-level `"recognizer": { "cmd": "...", "args": [...] }` so an
+interpreter and script can be supplied; per-item `"recognizer": false` opts
+out. The recognizer's stdout contract is a JSON object such as:
+
+```json
+{ "artist": "Surf Punks", "title": "Ballroom Blitz", "album": "", "confidence": 0.95 }
+```
+
+All fields are optional. Empty/missing artist+title, invalid JSON, launch
+failure, or non-zero exit is a non-fatal no-match warning. A successful hit
+takes precedence over missing/conflicting AcoustID evidence, seeds the
+Discogs search (`source: "recognizer+discogs"`), or fills empty fields
+directly when Discogs finds nothing (`source: "recognizer"`).
 
 # Rate limit
 

@@ -71,7 +71,7 @@
         "filled": { "type": "array", "items": { "type": "string" } },
         "confidence": { "type": "number" },
         "confidence_level": { "type": "string", "enum": ["high", "medium", "low"] },
-        "source": { "type": "string", "enum": ["discogs", "acoustid+discogs", "acoustid", "pinned"] },
+        "source": { "type": "string", "enum": ["discogs", "acoustid+discogs", "acoustid", "recognizer+discogs", "recognizer", "pinned"] },
         "candidates": {
           "type": "array",
           "items": {

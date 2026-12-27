@@ -120,6 +120,8 @@ pub struct DgLookupOpts {
     pub release_id: Option<u64> = .None,
     /// Confident AcoustID preflight result, used to pin or seed the search.
     pub aid: Option<AidInfo> = .None,
+    /// Secondary recognizer result, used instead of a missing/conflicting AcoustID hit.
+    pub recognizer: Option<RecognizerInfo> = .None,
 }
 
 /// Result of a Discogs lookup: the release, the matched track, the patch of
@@ -1289,6 +1291,32 @@ fn aid_build_patch(c: Canonical, aid: AidInfo) -> (Patch, Vec<str>) {
     (p, filled)
 }
 
+/// Normalizes recognizer confidence to a 0..100 scale. Values at or below 1
+/// are treated as fractions; larger values are already percentage-like.
+fn recognizer_confidence100(c: f64) -> f64 {
+    let scaled: f64 = if c <= 1.0 { c * 100.0 } else { c }
+    if scaled < 0.0 { return 0.0 }
+    if scaled > 100.0 { return 100.0 }
+    scaled
+}
+
+/// Converts secondary recognizer metadata into the AcoustID-shaped patch
+/// fallback. Recognizer output has no release date or MusicBrainz pin.
+fn recognizer_as_aid(move r: RecognizerInfo) -> AidInfo {
+    AidInfo {
+        artist: r.artist,
+        title: r.title,
+        album: r.album,
+        album_is_compilation: false,
+        date: "",
+        duration_s: 0.0,
+        score: recognizer_confidence100(r.confidence) / 100.0,
+        discogs_release_id: .None,
+        conflicting: false,
+        conflict_warning: "",
+    }
+}
+
 fn confidence_level(score: u64) -> str {
     if score >= 70u64 { "high" }
     else if score >= 40u64 { "medium" }
@@ -1304,6 +1332,7 @@ fn confidence_f64(score: u64) -> f64 {
 /// release fetch), candidate scoring, track match, and empty-field patch.
 pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpts) -> DgLookup needs { http.Client, std.sys.Clock } fails { AppError } {
     let aid: Option<AidInfo> = opts.aid.clone()
+    let recognizer: Option<RecognizerInfo> = opts.recognizer.clone()
     let artist: str = opt_str(c.album_artist)
     if artist.len == 0u64 { artist = opt_str(c.artist) }
     let album: str = opt_str(c.album)
@@ -1333,12 +1362,29 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
                     .Some(id) => {
                         // Defensive invariant: compilation pins must not steer
                         // the lookup even if a caller constructed AidInfo manually.
-                        if !a.album_is_compilation { pin = .Some(id) }
+                        if !a.album_is_compilation && !a.conflicting { pin = .Some(id) }
                         source = "acoustid+discogs"
                     },
                     .None => source = "acoustid+discogs",
                 }
             }
+        },
+        .None => (),
+    }
+    match recognizer.clone() {
+        .Some(r) => {
+            // The secondary recognizer is a fallback for missing or poisoned
+            // AcoustID clusters, so its evidence takes precedence here.
+            if r.artist.len > 0u64 { artist = r.artist.clone() }
+            if r.album.len > 0u64 { album = r.album.clone() }
+            if r.title.len > 0u64 && !generic_track_title(r.title) {
+                title = r.title.clone()
+                // Recognizer evidence is specifically the fallback for a missing
+                // or poisoned AcoustID result, so it replaces that match title.
+                match_title = r.title.clone()
+                has_real_aid_title = true
+            }
+            if pin.is_none() { source = "recognizer+discogs" }
         },
         .None => (),
     }
@@ -1358,12 +1404,39 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
         cands = dg_discover_releases(mut gate, token, query, file_s)?
     }
     if cands.len() == 0u64 {
-        // Discogs found nothing: fall back to AcoustID-verified metadata when available.
+        // Discogs found nothing: fall back to recognizer metadata first, then
+        // AcoustID-verified metadata. A conflicting AcoustID cluster is never
+        // allowed to become a high-confidence direct write.
+        match recognizer.clone() {
+            .Some(r) => {
+                let conf: f64 = recognizer_confidence100(r.confidence)
+                let lvl: str = if conf >= 70.0 { "high" } else if conf >= 40.0 { "medium" } else { "low" }
+                let (patch, filled): (Patch, Vec<str>) = aid_build_patch(c, recognizer_as_aid(move r))
+                return DgLookup {
+                    release: dg_release_empty(),
+                    hit: .None,
+                    patch,
+                    filled,
+                    confidence: conf,
+                    confidence_level: lvl,
+                    candidates: [],
+                    source: "recognizer",
+                    warnings: [],
+                }
+            },
+            .None => (),
+        }
         match aid {
             .Some(a) => {
-                let (patch, filled): (Patch, Vec<str>) = aid_build_patch(c, a)
-                let conf: f64 = if a.score > 1.0 { 100.0 } else { a.score * 100.0 }
+                let (patch, filled): (Patch, Vec<str>) = aid_build_patch(c, a.clone())
+                let conf0: f64 = if a.score > 1.0 { 100.0 } else { a.score * 100.0 }
+                let conf: f64 = if a.conflicting && conf0 > 39.0 { 39.0 } else { conf0 }
                 let lvl: str = if conf >= 70.0 { "high" } else if conf >= 40.0 { "medium" } else { "low" }
+                let warnings: Vec<str> = []
+                if a.conflicting {
+                    if a.conflict_warning.len > 0u64 { warnings.push(a.conflict_warning.clone()) }
+                    else { warnings.push("acoustid: conflicting recordings on fingerprint; capping confidence to low") }
+                }
                 return DgLookup {
                     release: dg_release_empty(),
                     hit: .None,
@@ -1373,7 +1446,7 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
                     confidence_level: lvl,
                     candidates: [],
                     source: "acoustid",
-                    warnings: [],
+                    warnings,
                 }
             },
             .None => fail AppError { code: "not_found", message: "no Discogs release matched the file's metadata" },
@@ -1421,11 +1494,32 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
     // titles yield to a real AcoustID title instead of forcing a mismatch.
     let want_title: str = if opt_str(c.title).len > 0u64 && !file_title_generic { opt_str(c.title) } else { match_title }
     let hit: Option<DgTrackHit> = match_release_track(best.release, want_title, file_s)
-    let (patch, filled): (Patch, Vec<str>) = dg_build_patch(c, best.release, hit, aid)
-    let final_score: u64 = if cap_generic_title && best.score > 39u64 { 39u64 } else { best.score }
+    // When a recognizer is present it is also the direct-metadata fallback;
+    // otherwise preserve the existing AcoustID fallback behavior.
+    let patch_seed: Option<AidInfo> = match recognizer.clone() {
+        .Some(r) => .Some(recognizer_as_aid(move r)),
+        .None => aid.clone(),
+    }
+    let (patch, filled): (Patch, Vec<str>) = dg_build_patch(c, best.release, hit, patch_seed)
+    let aid_conflict: bool = match aid.clone() {
+        .Some(a) => a.conflicting,
+        .None => false,
+    }
+    let cap_conflict: bool = aid_conflict && recognizer.is_none()
+    let final_score0: u64 = if cap_generic_title && best.score > 39u64 { 39u64 } else { best.score }
+    let final_score: u64 = if cap_conflict && final_score0 > 39u64 { 39u64 } else { final_score0 }
     let warnings: Vec<str> = []
     if cap_generic_title {
         warnings.push("generic placeholder track title without artist; capping Discogs confidence to low")
+    }
+    if cap_conflict {
+        match aid {
+            .Some(a) => {
+                if a.conflict_warning.len > 0u64 { warnings.push(a.conflict_warning.clone()) }
+                else { warnings.push("acoustid: conflicting recordings on fingerprint; capping confidence to low") }
+            },
+            .None => warnings.push("acoustid: conflicting recordings on fingerprint; capping confidence to low"),
+        }
     }
     DgLookup {
         release: best.release,

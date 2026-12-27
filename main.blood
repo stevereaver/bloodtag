@@ -576,6 +576,25 @@ fn resolve_acoustid_key(flag: Option<str>, opts: Option<AcoustIdOpts>) -> str ne
     }
 }
 
+fn push_unique_warning(mut notes: Vec<str>, note: str) {
+    if note.len == 0u64 { return }
+    if !notes.contains(note.clone()) { notes.push(note.clone()) }
+}
+
+fn recognizer_needed(acoustid_requested: bool, aid: Option<AidInfo>) -> bool {
+    if !acoustid_requested { return true }
+    match aid {
+        .Some(a) => a.conflicting,
+        .None => true,
+    }
+}
+
+fn canonical_artist_hint(c: Canonical) -> str {
+    let album_artist: str = opt_str(c.album_artist)
+    if album_artist.len > 0u64 { return album_artist }
+    opt_str(c.artist)
+}
+
 /// Runs the AcoustID preflight for one file. Returns the report; `warn` gets a
 /// note when AcoustID had no confident match so callers can surface it.
 fn run_acoustid(
@@ -583,6 +602,8 @@ fn run_acoustid(
     key_flag: Option<str>,
     fpcalc_flag: Option<str>,
     min_score: f64,
+    hint_artist: str,
+    hint_title: str,
     opts: Option<AcoustIdOpts>,
     mut agate: RateGate,
     mut mgate: RateGate,
@@ -607,7 +628,7 @@ fn run_acoustid(
         },
         .None => (),
     }
-    aid_lookup(file, key, fpcalc, ms, mut agate, mut mgate)?
+    aid_lookup(file, key, fpcalc, ms, hint_artist, hint_title, mut agate, mut mgate)?
 }
 
 priv fn cmd_discogs(
@@ -622,6 +643,7 @@ priv fn cmd_discogs(
     aid_key: Option<str>,
     fpcalc: Option<str>,
     min_score: f64,
+    recognizer_cmd: Option<str>,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, http.Client, std.sys.Clock, std.sys.Process } {
     let token: str = try { resolve_discogs_token(token_flag, .None)? } catch {
         e => return emit_error("discogs", .Some(file.clone()), e.code.clone(), e.message.clone()),
@@ -630,11 +652,12 @@ priv fn cmd_discogs(
         e => return emit_error("discogs", .Some(file.clone()), e.code.clone(), e.message.clone()),
     }
     let aid: Option<AidInfo> = .None
+    let recognizer: Option<RecognizerInfo> = .None
     let extra_warnings: Vec<str> = []
     if acoustid {
         let agate: RateGate = rate_gate_new(AID_INTERVAL_MS)
         let mgate: RateGate = rate_gate_new(MB_INTERVAL_MS)
-        let report: AidReport = try { run_acoustid(file.clone(), aid_key, fpcalc, min_score, .None, mut agate, mut mgate)? } catch {
+        let report: AidReport = try { run_acoustid(file.clone(), aid_key, fpcalc, min_score, canonical_artist_hint(canon.clone()), opt_str(canon.title), .None, mut agate, mut mgate)? } catch {
             e => return emit_error("discogs", .Some(file.clone()), e.code.clone(), e.message.clone()),
         }
         match report.hit {
@@ -642,17 +665,32 @@ priv fn cmd_discogs(
             .None => (),
         }
         for i in 0..report.warnings.len() {
-            extra_warnings.push(report.warnings[i].clone())
+            push_unique_warning(mut extra_warnings, report.warnings[i].clone())
         }
     }
+    match recognizer_cmd {
+        .Some(cmd) => {
+            if recognizer_needed(acoustid, aid.clone()) {
+                let report: RecognizerReport = run_recognizer(cmd, [], file.clone())
+                match report.hit {
+                    .Some(h) => recognizer = .Some(h),
+                    .None => (),
+                }
+                for i in 0..report.warnings.len() {
+                    push_unique_warning(mut extra_warnings, report.warnings[i].clone())
+                }
+            }
+        },
+        .None => (),
+    }
     let gate: RateGate = rate_gate_new(interval_ms)
-    let opts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id, aid }
+    let opts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id, aid, recognizer }
     let lookup: DgLookup = try { dg_lookup(mut gate, token, canon.clone(), opts)? } catch {
         e => return emit_error("discogs", .Some(file.clone()), e.code.clone(), e.message.clone()),
     }
     let notes: Vec<str> = lookup.warnings.clone()
     for i in 0..extra_warnings.len() {
-        notes.push(extra_warnings[i].clone())
+        push_unique_warning(mut notes, extra_warnings[i].clone())
     }
     let title_known: str = opt_str(canon.title)
     let is_unsafe: bool = !dry_run && !force && discogs_unsafe(lookup, title_known)
@@ -719,6 +757,7 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
     }
     let gate: RateGate = rate_gate_new(dg_interval)
     let aid_opts: Option<AcoustIdOpts> = m.acoustid.clone()
+    let rec_opts: Option<RecognizerOpts> = m.recognizer.clone()
     let agate: RateGate = rate_gate_new(AID_INTERVAL_MS)
     let mgate: RateGate = rate_gate_new(MB_INTERVAL_MS)
     let preps: Vec<Prep> = []
@@ -741,8 +780,9 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
                 e => return emit_error("batch", .Some(item_file.clone()), e.code.clone(), e.message.clone()),
             }
             let aid: Option<AidInfo> = .None
-            if m.operations[i].acoustid == .Some(true) {
-                let report: AidReport = try { run_acoustid(item_file.clone(), .None, .None, AID_DEFAULT_MIN_SCORE, aid_opts, mut agate, mut mgate)? } catch {
+            let acoustid_requested: bool = m.operations[i].acoustid == .Some(true)
+            if acoustid_requested {
+                let report: AidReport = try { run_acoustid(item_file.clone(), .None, .None, AID_DEFAULT_MIN_SCORE, canonical_artist_hint(seed.clone()), opt_str(seed.title), aid_opts, mut agate, mut mgate)? } catch {
                     e => return emit_error("batch", .Some(item_file.clone()), e.code.clone(), e.message.clone()),
                 }
                 match report.hit {
@@ -750,10 +790,36 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
                     .None => (),
                 }
                 for i in 0..report.warnings.len() {
-                    item_notes.push(report.warnings[i].clone())
+                    push_unique_warning(mut item_notes, report.warnings[i].clone())
                 }
             }
-            let lopts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id: m.operations[i].discogs_release_id, aid }
+            let recognizer: Option<RecognizerInfo> = .None
+            let rec_item_enabled: bool = match m.operations[i].recognizer {
+                .Some(v) => v,
+                .None => rec_opts.is_some(),
+            }
+            if rec_item_enabled && recognizer_needed(acoustid_requested, aid.clone()) {
+                match rec_opts.clone() {
+                    .Some(ro) => {
+                        if ro.cmd.len > 0u64 {
+                            let report: RecognizerReport = run_recognizer(ro.cmd.clone(), ro.args.clone(), item_file.clone())
+                            match report.hit {
+                                .Some(h) => recognizer = .Some(h),
+                                .None => (),
+                            }
+                            for ri in 0..report.warnings.len() {
+                                push_unique_warning(mut item_notes, report.warnings[ri].clone())
+                            }
+                        }
+                    },
+                    .None => {
+                        if m.operations[i].recognizer == .Some(true) {
+                            push_unique_warning(mut item_notes, "recognizer: requested but no top-level recognizer.cmd is configured")
+                        }
+                    },
+                }
+            }
+            let lopts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id: m.operations[i].discogs_release_id, aid, recognizer }
             let lookup: DgLookup = try { dg_lookup(mut gate, token, seed.clone(), lopts)? } catch {
                 e => return emit_error("batch", .Some(item_file.clone()), e.code.clone(), e.message.clone()),
             }
@@ -762,7 +828,7 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
                 return emit_error("batch", .Some(item_file.clone()), "unsafe", unsafe_message(lookup, title_known))
             }
             for j in 0..lookup.warnings.len() {
-                item_notes.push(lookup.warnings[j].clone())
+                push_unique_warning(mut item_notes, lookup.warnings[j].clone())
             }
             if discogs_unsafe(lookup, title_known) {
                 item_notes.push(unsafe_message(lookup, title_known))
@@ -849,9 +915,10 @@ fn usage_text() -> str {
     s.push("\n  batch MANIFEST                                 apply manifest operations")
     s.push("\n  discogs FILE [--token T] [--interval-ms N] [--release-id ID]")
     s.push("\n      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]")
-    s.push("\n      [--dry-run] [--force] [--no-backup]")
+    s.push("\n      [--recognizer-cmd CMD] [--dry-run] [--force] [--no-backup]")
     s.push("\n      look up the release on Discogs and fill empty fields (token: --token, discogs.token, or DISCOGS_TOKEN)")
     s.push("\n      --release-id pins a Discogs release; --acoustid runs an fpcalc/AcoustID preflight")
+    s.push("\n      --recognizer-cmd runs CMD FILE as a secondary recognizer fallback")
     s.push("\n")
     s
 }
@@ -943,6 +1010,7 @@ pub fn main() -> u8 {
             let aid_key: Option<str> = .None
             let fpcalc: Option<str> = .None
             let min_score: f64 = AID_DEFAULT_MIN_SCORE
+            let recognizer_cmd: Option<str> = .None
             let i: u64 = 1u64
             while i < args.len() {
                 let a: str = args[i].clone()
@@ -1008,6 +1076,12 @@ pub fn main() -> u8 {
                         std.Malformed { .. } => return emit_error("discogs", file.clone(), "bad_request", "--min-score must be a number"),
                     }
                     i += 2u64
+                } else if a == "--recognizer-cmd" {
+                    if i + 1u64 >= args.len() {
+                        return emit_error("discogs", file.clone(), "bad_request", "--recognizer-cmd requires a value")
+                    }
+                    recognizer_cmd = .Some(args[i + 1u64].clone())
+                    i += 2u64
                 } else if a.starts_with("--") {
                     return emit_error("discogs", file.clone(), "bad_request", "unknown option")
                 } else {
@@ -1024,7 +1098,7 @@ pub fn main() -> u8 {
                 .Some(f) => f,
                 .None => return usage(),
             }
-            return cmd_discogs(file, token, interval_ms, dry, force, no_backup, release_id, acoustid, aid_key, fpcalc, min_score)
+            return cmd_discogs(file, token, interval_ms, dry, force, no_backup, release_id, acoustid, aid_key, fpcalc, min_score, recognizer_cmd)
         }
         emit_error(command, .None, "bad_request", "unknown command")
     }

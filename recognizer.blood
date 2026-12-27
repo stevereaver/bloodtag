@@ -1,0 +1,79 @@
+namespace bloodtag
+
+const RECOGNIZER_TIMEOUT_NS: u64 = 60000000000u64
+
+/// Metadata returned by a pluggable secondary audio recognizer.
+pub struct RecognizerInfo {
+    pub artist: str,
+    pub title: str,
+    pub album: str,
+    /// Recognizer-reported confidence, normally 0..1 but 0..100 is accepted.
+    pub confidence: f64,
+}
+
+/// Non-fatal outcome of an external recognizer invocation.
+pub struct RecognizerReport {
+    pub hit: Option<RecognizerInfo>,
+    pub warnings: Vec<str>,
+}
+
+/// JSON stdout contract for `--recognizer-cmd` and batch recognizer hooks.
+@derive(std.Json)
+struct RecognizerJson {
+    artist: str = "",
+    title: str = "",
+    album: str = "",
+    confidence: f64 = 0.0,
+}
+
+fn recognizer_effective_hit(move j: RecognizerJson) -> Option<RecognizerInfo> {
+    if j.artist.len == 0u64 && j.title.len == 0u64 { return .None }
+    .Some(RecognizerInfo {
+        artist: j.artist,
+        title: j.title,
+        album: j.album,
+        confidence: j.confidence,
+    })
+}
+
+/// Parses recognizer stdout. Empty/missing artist+title and invalid JSON are
+/// both no-match outcomes; the warning string explains which one occurred.
+pub fn recognizer_parse_stdout(text: str) -> (Option<RecognizerInfo>, str) {
+    let body: str = std.text.trim(text)
+    if body.len == 0u64 {
+        return (.None, "recognizer: command produced no output")
+    }
+    let j: RecognizerJson = try { std.json.decode<RecognizerJson>(body)? } catch {
+        std.json.Bad { .. } => return (.None, "recognizer: command produced invalid JSON"),
+    }
+    match recognizer_effective_hit(move j) {
+        .Some(h) => (.Some(h), ""),
+        .None => (.None, "recognizer: no artist/title match"),
+    }
+}
+
+/// Runs `<cmd> [args...] <file>` with a 60 second timeout. All launch,
+/// non-zero exit, malformed-output, and no-match outcomes are non-fatal so a
+/// text-tag/Discogs lookup can still proceed when it has enough evidence.
+pub fn run_recognizer(cmd: str, args: Vec<str>, file: str) -> RecognizerReport needs { std.sys.Process } {
+    let warnings: Vec<str> = []
+    let command: std.sys.Command = std.sys.command(cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut command, args[i].clone())
+    }
+    std.sys.arg(mut command, file)
+    std.sys.timeout(mut command, RECOGNIZER_TIMEOUT_NS)
+    let out: std.sys.Output = try { std.sys.Process.run_status(command)? } catch {
+        std.sys.IoError { .. } => {
+            warnings.push("recognizer: cannot run command")
+            return RecognizerReport { hit: .None, warnings }
+        },
+    }
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        warnings.push("recognizer: command exited non-zero")
+        return RecognizerReport { hit: .None, warnings }
+    }
+    let (hit, warning): (Option<RecognizerInfo>, str) = recognizer_parse_stdout(out.stdout)
+    if warning.len > 0u64 { warnings.push(warning) }
+    RecognizerReport { hit, warnings }
+}

@@ -631,6 +631,172 @@ test "mb_discogs_id extracts release id from url-rels" {
 }
 
 
+test "aid_select_json detects poisoned fingerprint conflict" {
+    let body: str = "{\"status\":\"ok\",\"results\":[{\"score\":0.97,\"recordings\":[{\"id\":\"r1\",\"title\":\"Big Balls\",\"artists\":[{\"name\":\"AC/DC\"}],\"sources\":12,\"duration\":155.0,\"releases\":[{\"id\":\"mb-acdc\",\"title\":\"Dirty Deeds\",\"date\":\"1976\"}]},{\"id\":\"r2\",\"title\":\"Ballroom Blitz\",\"artists\":[{\"name\":\"Tia Carrere\"}],\"sources\":30,\"duration\":155.0,\"releases\":[{\"id\":\"mb-tia\",\"title\":\"Wayne's World\",\"date\":\"1992\"}]}]}]}"
+    let sel: AidSelection = aid_select_json_detailed(body, 0.8, 155.0, "", "")
+    assert sel.conflicting
+    assert sel.conflict_warning == "acoustid: conflicting recordings on fingerprint (AC/DC - Big Balls vs Tia Carrere - Ballroom Blitz)"
+    assert sel.pick.is_some()
+    assert !aid_should_pin_for_selection("mb-acdc", false, true)
+    assert aid_should_pin_for_selection("mb-acdc", false, false)
+}
+
+test "aid_select_json accepts integer recording durations" {
+    let body: str = "{\"status\":\"ok\",\"results\":[{\"score\":0.95,\"recordings\":[{\"id\":\"r1\",\"title\":\"Song\",\"artists\":[{\"name\":\"Artist\"}],\"sources\":12,\"duration\":155,\"releases\":[{\"id\":\"mb1\",\"title\":\"Album\",\"date\":\"2001\"}]}]}]}"
+    let sel: AidSelection = aid_select_json_detailed(body, 0.8, 155.0, "", "")
+    assert sel.pick.is_some()
+}
+
+test "aid_select_json does not flag same song multi-recording clusters" {
+    let body: str = "{\"status\":\"ok\",\"results\":[{\"score\":0.95,\"recordings\":[{\"id\":\"r1\",\"title\":\"Same Song\",\"artists\":[{\"name\":\"Same Artist\"}],\"sources\":2,\"duration\":200.0,\"releases\":[{\"id\":\"mb-low\",\"title\":\"Low Sources\",\"date\":\"2001\"}]},{\"id\":\"r2\",\"title\":\"Same Song\",\"artists\":[{\"name\":\"Same Artist\"}],\"sources\":30,\"duration\":200.0,\"releases\":[{\"id\":\"mb-high\",\"title\":\"High Sources\",\"date\":\"2002\"}]}]}]}"
+    let sel: AidSelection = aid_select_json_detailed(body, 0.8, 200.0, "", "")
+    assert !sel.conflicting
+    assert sel.conflict_warning == ""
+    match sel.pick {
+        .Some(p) => {
+            assert p.album == "High Sources"
+            assert p.mb_release_id == "mb-high"
+        },
+        .None => assert false,
+    }
+}
+
+test "aid_select_json uses duration proximity and text hints in ranking" {
+    let body: str = "{\"status\":\"ok\",\"results\":[{\"score\":0.95,\"recordings\":[{\"id\":\"r1\",\"title\":\"Wrong Title\",\"artists\":[{\"name\":\"Wrong Artist\"}],\"sources\":50,\"duration\":200.0,\"releases\":[{\"id\":\"mb-wrong\",\"title\":\"Wrong Album\",\"date\":\"2001\"}]},{\"id\":\"r2\",\"title\":\"Right Title\",\"artists\":[{\"name\":\"Right Artist\"}],\"sources\":1,\"duration\":290.0,\"releases\":[{\"id\":\"mb-right\",\"title\":\"Right Album\",\"date\":\"2002\"}]}]}]}"
+    let sel: AidSelection = aid_select_json_detailed(body, 0.8, 200.0, "Right Artist", "Right Title")
+    match sel.pick {
+        .Some(p) => {
+            assert p.artist == "Right Artist"
+            assert p.title == "Right Title"
+            assert p.album == "Right Album"
+        },
+        .None => assert false,
+    }
+    let body2: str = "{\"status\":\"ok\",\"results\":[{\"score\":0.95,\"recordings\":[{\"id\":\"r1\",\"title\":\"Song\",\"artists\":[{\"name\":\"Artist\"}],\"sources\":50,\"duration\":300.0,\"releases\":[{\"id\":\"mb-far\",\"title\":\"Far\",\"date\":\"2001\"}]},{\"id\":\"r2\",\"title\":\"Song\",\"artists\":[{\"name\":\"Artist\"}],\"sources\":10,\"duration\":201.0,\"releases\":[{\"id\":\"mb-near\",\"title\":\"Near\",\"date\":\"2002\"}]}]}]}"
+    let sel2: AidSelection = aid_select_json_detailed(body2, 0.8, 200.0, "", "")
+    match sel2.pick {
+        .Some(p) => assert p.album == "Near",
+        .None => assert false,
+    }
+}
+
+test "recognizer stdout parsing handles match empty and invalid json" {
+    let (hit, warning): (Option<RecognizerInfo>, str) = recognizer_parse_stdout("  {\"artist\":\"Surf Punks\",\"title\":\"Ballroom Blitz\",\"album\":\"\",\"confidence\":0.95}
+")
+    assert warning == ""
+    match hit {
+        .Some(h) => {
+            assert h.artist == "Surf Punks"
+            assert h.title == "Ballroom Blitz"
+            assert h.confidence == 0.95
+        },
+        .None => assert false,
+    }
+    let (empty_hit, empty_warning): (Option<RecognizerInfo>, str) = recognizer_parse_stdout("{}")
+    assert empty_hit.is_none()
+    assert empty_warning == "recognizer: no artist/title match"
+    let (bad_hit, bad_warning): (Option<RecognizerInfo>, str) = recognizer_parse_stdout("not json")
+    assert bad_hit.is_none()
+    assert bad_warning == "recognizer: command produced invalid JSON"
+}
+
+test "batch manifest decodes recognizer settings" {
+    let body: str = "{\"operations\":[{\"file\":\"a.mp3\",\"patch\":{},\"discogs\":true,\"recognizer\":false}],\"recognizer\":{\"cmd\":\"python\",\"args\":[\"tools/shazam_recognizer.py\"]}}"
+    let m: BatchManifest = std.json.decode<BatchManifest>(body)?
+    match m.recognizer {
+        .Some(r) => {
+            assert r.cmd == "python"
+            assert r.args.len() == 1u64
+            assert r.args[0] == "tools/shazam_recognizer.py"
+        },
+        .None => assert false,
+    }
+    match m.operations[0].recognizer {
+        .Some(v) => assert !v,
+        .None => assert false,
+    }
+}
+
+fn conflicting_aid_fixture() -> AidInfo {
+    AidInfo {
+        artist: "Alpha".clone(),
+        title: "Song".clone(),
+        album: "".clone(),
+        album_is_compilation: false,
+        date: "".clone(),
+        duration_s: 200.0,
+        score: 0.97,
+        discogs_release_id: .None,
+        conflicting: true,
+        conflict_warning: "acoustid: conflicting recordings on fingerprint (Alpha - Song vs Beta - Other)".clone(),
+    }
+}
+
+test "dg_lookup ignores a pinned release id on conflicting AcoustID" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Alpha&track=Song" }, 200, "{\"results\":[{\"id\":11,\"type\":\"release\",\"title\":\"Alpha - Song\",\"year\":\"1980\"}]}")
+        http.ClientStubCtrl.on_get("/releases/11", 200, "{\"id\":11,\"title\":\"Song\",\"artists\":[{\"name\":\"Alpha\"}],\"released\":\"1980-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Song\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"CD\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/11\"}")
+        let c: Canonical = std.Default.default()
+        let aid0: AidInfo = conflicting_aid_fixture()
+        aid0.discogs_release_id = .Some(999u64)
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .Some(200.0), release_id: .None, aid: .Some(aid0), recognizer: .None }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 11u64
+        assert lookup.confidence_level == "low"
+    }
+}
+
+test "dg_lookup caps conflicting AcoustID confidence low and unsafe" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Alpha&track=Song" }, 200, "{\"results\":[{\"id\":11,\"type\":\"release\",\"title\":\"Alpha - Song\",\"year\":\"1980\"}]}")
+        http.ClientStubCtrl.on_get("/releases/11", 200, "{\"id\":11,\"title\":\"Song\",\"artists\":[{\"name\":\"Alpha\"}],\"released\":\"1980-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Song\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"CD\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/11\"}")
+        let c: Canonical = std.Default.default()
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .Some(200.0), release_id: .None, aid: .Some(conflicting_aid_fixture()), recognizer: .None }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.confidence <= 39.0
+        assert lookup.confidence_level == "low"
+        assert lookup.warnings.contains("acoustid: conflicting recordings on fingerprint (Alpha - Song vs Beta - Other)")
+        assert discogs_unsafe(lookup, "")
+        assert exit_for("unsafe") == 3u8
+    }
+}
+
+test "dg_lookup recognizer takes precedence over conflicting AcoustID" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Surf+Punks&track=Ballroom+Blitz" }, 200, "{\"results\":[{\"id\":21,\"type\":\"release\",\"title\":\"Surf Punks - Ballroom Blitz\",\"year\":\"1982\"}]}")
+        http.ClientStubCtrl.on_get("/releases/21", 200, "{\"id\":21,\"title\":\"Ballroom Blitz\",\"artists\":[{\"name\":\"Surf Punks\"}],\"released\":\"1982-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Ballroom Blitz\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/21\"}")
+        let c: Canonical = std.Default.default()
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Surf Punks".clone(), title: "Ballroom Blitz".clone(), album: "".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .Some(200.0), release_id: .None, aid: .Some(conflicting_aid_fixture()), recognizer: .Some(rec) }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.source == "recognizer+discogs"
+        assert lookup.release.id == 21u64
+        assert lookup.hit.is_some()
+        assert lookup.confidence_level != "low"
+    }
+}
+
+test "dg_lookup uses recognizer directly when Discogs has no match" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Surf+Punks&release_title=Surf+Album" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&q=Surf+Punks+Ballroom+Blitz" }, 200, "{\"results\":[]}")
+        let c: Canonical = std.Default.default()
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Surf Punks".clone(), title: "Ballroom Blitz".clone(), album: "Surf Album".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .Some(200.0), release_id: .None, aid: .None, recognizer: .Some(rec) }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.source == "recognizer"
+        assert lookup.confidence == 95.0
+        assert lookup.patch.artist == .Some("Surf Punks")
+        assert lookup.patch.title == .Some("Ballroom Blitz")
+        assert lookup.patch.album == .Some("Surf Album")
+    }
+}
+
+
 fn frame22(id: str, move body: Vec<u8>) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push_bytes(std.bytes.of_str(id))

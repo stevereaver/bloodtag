@@ -50,13 +50,23 @@ generate a personal access token) rather than guessing.
   cannot auto-write. When AcoustID supplies a real title, that title is used
   for the tracklist match and title backfill instead of the placeholder.
 - `--acoustid` / `"acoustid": true` runs an fpcalc + AcoustID preflight that
-  can pin or seed the Discogs match (`source: "acoustid+discogs"`) or fill
-  empty fields directly (`source: "acoustid"`). Non-compilation releasegroups
-  are preferred. If only a compilation is linked, its pin/album do not seed
-  Discogs, allowing the original single/album year to win; compilation metadata
-  remains a no-Discogs-hit fallback. Requires `fpcalc` on PATH or
-  `--fpcalc`/`"fpcalc"`, and an API key via `--acoustid-key`,
-  `ACOUSTID_API_KEY`, or `"acoustid": { "api_key": ... }`.
+  ranks all recordings above threshold by linkage `sources`, recording-duration
+  proximity, and existing/patch artist/title agreement. It can pin or seed the
+  Discogs match (`source: "acoustid+discogs"`) or fill empty fields directly
+  (`source: "acoustid"`). Non-compilation releasegroups are preferred. If only
+  a compilation is linked, its pin/album do not seed Discogs, allowing the
+  original single/album year to win; compilation metadata remains a
+  no-Discogs-hit fallback. If linked recordings disagree on both normalized
+  artist and normalized title, the cluster is treated as poisoned: the warning
+  names the conflicting `Artist - Title` pairs, the MusicBrainz pin is skipped,
+  confidence is capped low, and non-dry-run writes are unsafe unless forced.
+  Requires `fpcalc` on PATH or `--fpcalc`/`"fpcalc"`, and an API key via
+  `--acoustid-key`, `ACOUSTID_API_KEY`, or `"acoustid": { "api_key": ... }`.
+- `--recognizer-cmd` / top-level batch `"recognizer"` plugs in a secondary
+  recognizer (Shazam/`shazamio`, ACRCloud, AudD, or any CLI matching the JSON
+  stdout contract). It runs when AcoustID is absent, misses, or conflicts; a
+  successful artist/title takes precedence over the bad/missing AcoustID seed
+  and reports `source: "recognizer+discogs"` or `"recognizer"`.
 - Release data maps to canonical fields: matched tracklist title → `title`
   (falling back to the AcoustID title when no tracklist row matches), artists →
   `artist`/`album_artist`, release title → `album`, `released` (fallback integer
@@ -92,6 +102,7 @@ generate a personal access token) rather than guessing.
 2. If the release is right, re-run without `--dry-run`; if a lower-ranked
    candidate is better, re-run with `--release-id <id>`.
 3. For files with missing/ambiguous text tags, try `--acoustid` first (needs
-   `fpcalc` and an AcoustID key).
+   `fpcalc` and an AcoustID key), optionally with `--recognizer-cmd` as a
+   fallback for AcoustID misses or poisoned conflicting clusters.
 4. For many files, build a batch manifest with `"discogs": true` per item and
   `discogs.token`/`interval_ms` at the top level; dry-run a sample first.

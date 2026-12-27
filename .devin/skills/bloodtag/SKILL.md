@@ -27,7 +27,7 @@ bloodtag set FILE [--dry-run] [--force] [--no-backup]
 bloodtag batch MANIFEST [--dry-run equivalent via manifest flags]
 bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
                      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]
-                     [--dry-run] [--force] [--no-backup]
+                     [--recognizer-cmd CMD] [--dry-run] [--force] [--no-backup]
 ```
 
 - `get` / `validate` — parse and report canonical `fields`, `pictures` (metadata
@@ -70,11 +70,12 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
   "operations": [
     { "file": "a.mp3", "patch": { "title": "A" } },
     { "file": "b.flac", "patch": {}, "discogs": true,
-      "discogs_release_id": 12345, "acoustid": true }
+      "discogs_release_id": 12345, "acoustid": true, "recognizer": true }
   ],
   "dry_run": false, "force": false, "no_backup": false,
   "discogs": { "token": "...", "interval_ms": 1100 },
-  "acoustid": { "api_key": "...", "fpcalc": "fpcalc", "min_score": 0.8 }
+  "acoustid": { "api_key": "...", "fpcalc": "fpcalc", "min_score": 0.8 },
+  "recognizer": { "cmd": "python", "args": ["tools/shazam_recognizer.py"] }
 }
 ```
 
@@ -85,6 +86,9 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
 - `discogs.token` falls back to the `DISCOGS_TOKEN` env var; `interval_ms`
   defaults to 1100. `acoustid.api_key` falls back to `ACOUSTID_API_KEY`;
   `acoustid.min_score` defaults to 0.80.
+- Top-level `recognizer.cmd` runs `<cmd> [args...] <FILE>` (60s timeout) as a
+  secondary recognizer. It is enabled by default when configured and AcoustID
+  is absent, misses, or conflicts; per-item `"recognizer": false` opts out.
 
 ## Discogs backfill
 
@@ -121,12 +125,26 @@ genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), zero date/year
   known title) or `confidence_level: "low"` fails `unsafe` (exit 3).
 - **AcoustID:** `--acoustid` (+ `--acoustid-key`/`--fpcalc`/`--min-score`, or
   manifest `"acoustid"`) fingerprints the audio via `fpcalc`, queries
-  api.acoustid.org, and can pin/seed the Discogs match
+  api.acoustid.org with recording `sources`/`duration`, ranks all recordings
+  above threshold using linkage count, duration proximity, and existing/patch
+  artist/title agreement, and can pin/seed the Discogs match
   (`source: "acoustid+discogs"`) or fill fields directly (`"acoustid"`).
   Non-compilation releasegroups are preferred. If only a compilation is linked,
   its MusicBrainz pin and album are not used to seed Discogs (so the original
   single/album year can win); compilation metadata is only a no-Discogs-hit
-  fallback.
+  fallback. If linked recordings disagree on both normalized artist and title
+  (a poisoned cluster such as `AC/DC - Big Balls` vs
+  `Tia Carrere - Ballroom Blitz`), the warning names the conflicting pairs,
+  the MusicBrainz pin is skipped, confidence is capped low, and non-dry-run
+  writes hit the normal `unsafe` exit-3 guard unless `--force` is used.
+- **Secondary recognizer:** `--recognizer-cmd CMD` or batch top-level
+  `"recognizer"` runs a user-supplied recognizer when AcoustID is absent,
+  misses, or conflicts. Stdout must be JSON like
+  `{ "artist": "Surf Punks", "title": "Ballroom Blitz", "album": "", "confidence": 0.95 }`
+  (all fields optional). Empty artist+title, invalid JSON, launch failure, or
+  non-zero exit is a non-fatal no-match warning. A hit takes precedence over
+  missing/conflicting AcoustID evidence and yields `source`:
+  `"recognizer+discogs"` or `"recognizer"`.
 - Fills: `title` (matched tracklist title, falling back to AcoustID when no
   tracklist row matches), `artist`, `album_artist`, `album`, `date`/`year`
   (from `released`), `genre` (from `styles`, fallback `genres`), `comment`
@@ -144,6 +162,38 @@ genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), zero date/year
   actually set), `confidence`/`confidence_level`, `source`, and `candidates`
   (ranked releases considered). `filled: []` means the lookup matched but
   nothing was empty.
+
+## Plugging in a recognizer script
+
+Batch manifests can supply interpreter arguments. Example using `shazamio`:
+
+```json
+"recognizer": { "cmd": "python", "args": ["tools/shazam_recognizer.py"] }
+```
+
+```python
+# tools/shazam_recognizer.py
+import asyncio, json, sys
+from shazamio import Shazam
+
+async def main():
+    async with Shazam() as shazam:
+        result = await shazam.recognize(sys.argv[1])
+    track = result.track
+    if track is None:
+        print("{}")
+    else:
+        print(json.dumps({
+            "artist": track.subtitle or "",
+            "title": track.title or "",
+            "album": "",
+        }))
+
+asyncio.run(main())
+```
+
+The CLI form `--recognizer-cmd CMD` appends only the audio file path, so use a
+self-contained executable/wrapper there; use batch `args` for an interpreter.
 
 ## Recommended agent workflow
 
@@ -177,6 +227,7 @@ genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), zero date/year
 ## Repo layout
 
 `main.blood` CLI/batch pipeline · `discogs.blood` Discogs client + scoring ·
-`acoustid.blood` fpcalc/AcoustID/MusicBrainz preflight ·
+`acoustid.blood` fpcalc/AcoustID ranking/conflict detection/MusicBrainz preflight ·
+`recognizer.blood` external recognizer process hook ·
 `model.blood` types, `mp3.blood` ID3v2.2/v2.3/v2.4 parser/upgrader, `flac.blood` parser, `tags.blood` patch
 logic, `bloodtag_tests.blood` tests, `schemas/` JSON Schemas for the contract.

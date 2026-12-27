@@ -24,6 +24,10 @@ pub struct AidInfo {
     pub duration_s: f64,
     pub score: f64,
     pub discogs_release_id: Option<u64>,
+    /// True when recordings linked to the matched fingerprint disagree on both artist and title.
+    pub conflicting: bool = false,
+    /// Human-readable conflict detail, including the conflicting "Artist - Title" pair.
+    pub conflict_warning: str = "",
 }
 
 /// Outcome of an AcoustID preflight: the confident hit (if any) and the best
@@ -31,8 +35,12 @@ pub struct AidInfo {
 pub struct AidReport {
     pub hit: Option<AidInfo>,
     pub best_score: f64,
-    /// Non-fatal notes: a below-threshold or recording-less match, and any
-    /// best-effort MusicBrainz pin failure.
+    /// True when recordings linked to the matched fingerprint disagree on both artist and title.
+    pub conflicting: bool,
+    /// Human-readable conflict detail, including the conflicting "Artist - Title" pair.
+    pub conflict_warning: str,
+    /// Non-fatal notes: a below-threshold or recording-less match, a fingerprint
+    /// recording conflict, and any best-effort MusicBrainz pin failure.
     pub warnings: Vec<str>,
 }
 
@@ -84,6 +92,10 @@ struct AidRecordingIn {
     artists: Vec<AidArtistIn> = [],
     releases: Vec<AidReleaseIn> = [],
     releasegroups: Vec<AidReleaseGroupIn> = [],
+    /// Number of users/sources that have submitted this recording linkage.
+    sources: u64 = 0u64,
+    /// MusicBrainz recording duration in seconds, when present.
+    duration: f64 = 0.0,
 }
 
 @derive(std.Json)
@@ -196,58 +208,174 @@ fn aid_rg_compilation(g: AidReleaseGroupIn) -> bool {
     false
 }
 
-/// Picks the best recording from decoded AcoustID results at or above
-/// `min_score`. Also returns the best score seen for diagnostics.
-pub fn aid_select(resp: AidResponseIn, min_score: f64, duration_s: f64) -> (Option<AidPick>, f64) {
+/// Detailed recording selection for an AcoustID response.
+pub struct AidSelection {
+    pub pick: Option<AidPick>,
+    pub best_score: f64,
+    pub conflicting: bool,
+    pub conflict_warning: str,
+}
+
+fn aid_norm_key(s: str) -> str {
+    norm_track(s)
+}
+
+fn aid_pair_label(artist: str, title: str) -> str {
+    let out: str = artist.clone()
+    out.push(" - ")
+    out.push(title)
+    out
+}
+
+/// Adds every recording identity that conflicts with at least one other
+/// identity. Identities conflict only when both normalized artist and
+/// normalized title differ; duplicate album/single rows for the same song do not.
+fn aid_conflict_warning(resp: AidResponseIn, min_score: f64) -> str {
+    let artists: Vec<str> = []
+    let titles: Vec<str> = []
+    let labels: Vec<str> = []
+    for i in 0..resp.results.len() {
+        if resp.results[i].score < min_score { continue }
+        for j in 0..resp.results[i].recordings.len() {
+            let r = resp.results[i].recordings[j].clone()
+            let artist: str = aid_join_names(r.artists)
+            let title: str = r.title.clone()
+            let an: str = aid_norm_key(artist)
+            let tn: str = aid_norm_key(title)
+            if an.len == 0u64 || tn.len == 0u64 { continue }
+            artists.push(an)
+            titles.push(tn)
+            labels.push(aid_pair_label(artist, title))
+        }
+    }
+    let conflicting_labels: Vec<str> = []
+    for i in 0..artists.len() {
+        let conflicts: bool = false
+        for j in 0..artists.len() {
+            if i == j { continue }
+            if artists[i] != artists[j] && titles[i] != titles[j] {
+                conflicts = true
+                break
+            }
+        }
+        if conflicts && !conflicting_labels.contains(labels[i].clone()) {
+            conflicting_labels.push(labels[i].clone())
+        }
+    }
+    if conflicting_labels.len() < 2u64 { return "" }
+    let msg: str = "acoustid: conflicting recordings on fingerprint ("
+    msg.push(join_strs(conflicting_labels, " vs "))
+    msg.push(")")
+    msg
+}
+
+fn aid_duration_points(recording_s: f64, file_s: f64) -> f64 {
+    if recording_s <= 0.0 || file_s <= 0.0 { return 0.0 }
+    let diff: f64 = recording_s - file_s
+    let d: f64 = if diff < 0.0 { -diff } else { diff }
+    if d <= 1.0 { 120.0 }
+    else if d <= 3.0 { 100.0 }
+    else if d <= 10.0 { 70.0 }
+    else if d <= 30.0 { 30.0 }
+    else { 0.0 }
+}
+
+fn aid_source_points(sources: u64) -> f64 {
+    let capped: u64 = if sources > 50u64 { 50u64 } else { sources }
+    capped.to_f64() * 2.0
+}
+
+fn aid_hint_artist_points(recording_artist: str, hint_artist: str) -> f64 {
+    let hn: str = aid_norm_key(hint_artist)
+    if hn.len == 0u64 { return 0.0 }
+    if aid_norm_key(recording_artist) == hn { 180.0 } else { 0.0 }
+}
+
+fn aid_hint_title_points(recording_title: str, hint_title: str) -> f64 {
+    if hint_title.len == 0u64 || generic_track_title(hint_title) { return 0.0 }
+    let hn: str = aid_norm_key(hint_title)
+    if hn.len == 0u64 { return 0.0 }
+    if aid_norm_key(recording_title) == hn { 180.0 } else { 0.0 }
+}
+
+/// Score used to rank all recording rows above the fingerprint threshold.
+/// Existing/patch text agreement is deliberately strongest, then duration
+/// proximity, then the breadth of the recording linkage (`sources`).
+fn aid_candidate_score(result_score: f64, r: AidRecordingIn, file_s: f64, hint_artist: str, hint_title: str) -> f64 {
+    let artist: str = aid_join_names(r.artists)
+    let score: f64 = result_score * 100.0
+    score += aid_hint_artist_points(artist, hint_artist)
+    score += aid_hint_title_points(r.title, hint_title)
+    score += aid_duration_points(r.duration, file_s)
+    score += aid_source_points(r.sources)
+    score
+}
+
+/// Extracts album/date/release MBID metadata for one recording, preferring a
+/// non-compilation releasegroup so Discogs is seeded with the original
+/// single/album rather than a later compilation.
+fn aid_recording_context(r: AidRecordingIn) -> (str, str, str, bool) {
+    let album: str = ""
+    let date: str = ""
+    let mbid: str = ""
+    let chosen_group: Option<AidReleaseGroupIn> = .None
+    let compilation_group: Option<AidReleaseGroupIn> = .None
+    for k in 0..r.releasegroups.len() {
+        let g: AidReleaseGroupIn = r.releasegroups[k].clone()
+        if g.releases.len() == 0u64 { continue }
+        if aid_rg_compilation(g.clone()) {
+            if compilation_group.is_none() { compilation_group = .Some(g.clone()) }
+        } else {
+            chosen_group = .Some(g.clone())
+            break
+        }
+    }
+    if chosen_group.is_none() { chosen_group = compilation_group }
+    let album_is_compilation: bool = false
+    match chosen_group {
+        .Some(g) => {
+            album_is_compilation = aid_rg_compilation(g.clone())
+            album = g.title.clone()
+            if album.len == 0u64 { album = g.releases[0].title.clone() }
+            date = aid_date_text(g.releases[0].date.clone())
+            mbid = g.releases[0].id.clone()
+        },
+        .None => (),
+    }
+    if mbid.len == 0u64 && r.releases.len() > 0u64 {
+        let rel: AidReleaseIn = r.releases[0].clone()
+        album = rel.title.clone()
+        date = aid_date_text(rel.date.clone())
+        mbid = rel.id.clone()
+    }
+    (album, date, mbid, album_is_compilation)
+}
+
+/// Picks the best recording from every decoded AcoustID result at or above
+/// `min_score`, using text hints, recording duration proximity, linkage
+/// sources, and fingerprint score. Also detects poisoned fingerprint clusters.
+pub fn aid_select_detailed(resp: AidResponseIn, min_score: f64, duration_s: f64, hint_artist: str, hint_title: str) -> AidSelection {
     let best_score: f64 = 0.0
     for i in 0..resp.results.len() {
         let s: f64 = resp.results[i].score
         if s > best_score { best_score = s }
     }
-    if best_score < min_score { return (.None, best_score) }
+    let conflict_warning: str = aid_conflict_warning(resp.clone(), min_score)
+    let conflicting: bool = conflict_warning.len > 0u64
+    if best_score < min_score {
+        return AidSelection { pick: .None, best_score, conflicting, conflict_warning }
+    }
     let pick: Option<AidPick> = .None
+    let pick_points: f64 = -1.0
     for i in 0..resp.results.len() {
         if resp.results[i].score < min_score { continue }
         for j in 0..resp.results[i].recordings.len() {
             let r = resp.results[i].recordings[j].clone()
             if r.title.len == 0u64 && r.artists.len() == 0u64 { continue }
-            let album: str = ""
-            let date: str = ""
-            let mbid: str = ""
-            // Releases usually nest under releasegroups (where the album title
-            // lives). Prefer a non-compilation group so Discogs is seeded with
-            // the original single/album rather than a later compilation; keep
-            // a compilation only when it is the sole linked group.
-            let chosen_group: Option<AidReleaseGroupIn> = .None
-            let compilation_group: Option<AidReleaseGroupIn> = .None
-            for k in 0..r.releasegroups.len() {
-                let g: AidReleaseGroupIn = r.releasegroups[k].clone()
-                if g.releases.len() == 0u64 { continue }
-                if aid_rg_compilation(g.clone()) {
-                    if compilation_group.is_none() { compilation_group = .Some(g.clone()) }
-                } else {
-                    chosen_group = .Some(g.clone())
-                    break
-                }
-            }
-            if chosen_group.is_none() { chosen_group = compilation_group }
-            let album_is_compilation: bool = false
-            match chosen_group {
-                .Some(g) => {
-                    album_is_compilation = aid_rg_compilation(g.clone())
-                    album = g.title.clone()
-                    if album.len == 0u64 { album = g.releases[0].title.clone() }
-                    date = aid_date_text(g.releases[0].date.clone())
-                    mbid = g.releases[0].id.clone()
-                },
-                .None => (),
-            }
-            if mbid.len == 0u64 && r.releases.len() > 0u64 {
-                let rel: AidReleaseIn = r.releases[0].clone()
-                album = rel.title.clone()
-                date = aid_date_text(rel.date.clone())
-                mbid = rel.id.clone()
-            }
+            let points: f64 = aid_candidate_score(resp.results[i].score, r.clone(), duration_s, hint_artist, hint_title)
+            let better: bool = pick.is_none() || points > pick_points
+            if !better { continue }
+            let (album, date, mbid, album_is_compilation): (str, str, str, bool) = aid_recording_context(r.clone())
             pick = .Some(AidPick {
                 artist: aid_join_names(r.artists),
                 title: r.title,
@@ -258,19 +386,30 @@ pub fn aid_select(resp: AidResponseIn, min_score: f64, duration_s: f64) -> (Opti
                 score: resp.results[i].score,
                 mb_release_id: mbid,
             })
-            break
+            pick_points = points
         }
-        if pick.is_some() { break }
     }
-    (pick, best_score)
+    AidSelection { pick, best_score, conflicting, conflict_warning }
+}
+
+/// Compatibility wrapper returning only the pick and best fingerprint score.
+pub fn aid_select(resp: AidResponseIn, min_score: f64, duration_s: f64) -> (Option<AidPick>, f64) {
+    let sel: AidSelection = aid_select_detailed(resp, min_score, duration_s, "", "")
+    (sel.pick, sel.best_score)
 }
 
 /// Decodes an AcoustID lookup response body and selects the best recording.
-pub fn aid_select_json(text: str, min_score: f64, duration_s: f64) -> (Option<AidPick>, f64) {
+pub fn aid_select_json_detailed(text: str, min_score: f64, duration_s: f64, hint_artist: str, hint_title: str) -> AidSelection {
     let resp: AidResponseIn = try { std.json.decode<AidResponseIn>(text)? } catch {
-        std.json.Bad { .. } => return (.None, 0.0),
+        std.json.Bad { .. } => return AidSelection { pick: .None, best_score: 0.0, conflicting: false, conflict_warning: "" },
     }
-    aid_select(resp, min_score, duration_s)
+    aid_select_detailed(resp, min_score, duration_s, hint_artist, hint_title)
+}
+
+/// Compatibility wrapper returning only the pick and best fingerprint score.
+pub fn aid_select_json(text: str, min_score: f64, duration_s: f64) -> (Option<AidPick>, f64) {
+    let sel: AidSelection = aid_select_json_detailed(text, min_score, duration_s, "", "")
+    (sel.pick, sel.best_score)
 }
 
 /// `std.text.find` as an Option: `.None` when the needle is absent.
@@ -432,6 +571,12 @@ fn aid_should_pin(mbid: str, album_is_compilation: bool) -> bool {
     mbid.len > 0u64 && !album_is_compilation
 }
 
+/// Pinning is additionally disabled for a conflicting fingerprint cluster:
+/// no single recording MBID is trustworthy enough to pin a Discogs release.
+fn aid_should_pin_for_selection(mbid: str, album_is_compilation: bool, conflicting: bool) -> bool {
+    !conflicting && aid_should_pin(mbid, album_is_compilation)
+}
+
 /// Best-effort resolution of a MusicBrainz release MBID to a Discogs release
 /// id through the release's `url-rels` relations. A MusicBrainz failure
 /// (outage, rate limit, bad JSON) never fails the caller: it becomes a
@@ -463,6 +608,8 @@ pub fn aid_lookup(
     api_key: str,
     fpcalc: str,
     min_score: f64,
+    hint_artist: str,
+    hint_title: str,
     mut agate: RateGate,
     mut mgate: RateGate,
 ) -> AidReport needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { AppError } {
@@ -480,34 +627,37 @@ pub fn aid_lookup(
     body.push("&")
     std.url.push_query(mut body, "fingerprint", fingerprint)
     body.push("&")
-    std.url.push_query(mut body, "meta", "recordings releasegroups releases compress")
+    std.url.push_query(mut body, "meta", "recordings releasegroups releases sources compress")
     let resp: AidResponseIn = aid_post_json<AidResponseIn>(mut agate, AID_BASE, body, AID_CLIENT)?
     if resp.status != "ok" {
         let msg: str = "AcoustID returned status "
         msg.push(resp.status)
         aid_error(msg)?
     }
-    let (pick, best_score): (Option<AidPick>, f64) = aid_select(resp, min_score, duration_s)
+    let sel: AidSelection = aid_select_detailed(resp, min_score, duration_s, hint_artist, hint_title)
     let warnings: Vec<str> = []
-    let chosen: AidPick = match pick {
+    if sel.conflicting {
+        warnings.push(sel.conflict_warning.clone())
+    }
+    let chosen: AidPick = match sel.pick {
         .Some(p) => p,
         .None => {
-            if best_score >= min_score {
+            if sel.best_score >= min_score {
                 let msg: str = "acoustid: matched fingerprint (best score "
-                msg.push(std.text.show(best_score))
+                msg.push(std.text.show(sel.best_score))
                 msg.push(") has no linked recordings")
                 warnings.push(msg)
             } else {
                 let msg: str = "acoustid: no confident match (best score "
-                msg.push(std.text.show(best_score))
+                msg.push(std.text.show(sel.best_score))
                 msg.push(" below minimum)")
                 warnings.push(msg)
             }
-            return AidReport { hit: .None, best_score, warnings }
+            return AidReport { hit: .None, best_score: sel.best_score, conflicting: sel.conflicting, conflict_warning: sel.conflict_warning, warnings }
         },
     }
     let discogs_id: Option<u64> = .None
-    if aid_should_pin(chosen.mb_release_id, chosen.album_is_compilation) {
+    if aid_should_pin_for_selection(chosen.mb_release_id, chosen.album_is_compilation, sel.conflicting) {
         // Best effort: a MusicBrainz outage must not discard a confident match.
         let (pin, pin_warnings): (Option<u64>, Vec<str>) = aid_mb_pin(chosen.mb_release_id, mut mgate)
         discogs_id = pin
@@ -525,8 +675,12 @@ pub fn aid_lookup(
             duration_s: chosen.duration_s,
             score: chosen.score,
             discogs_release_id: discogs_id,
+            conflicting: sel.conflicting,
+            conflict_warning: sel.conflict_warning.clone(),
         }),
-        best_score,
+        best_score: sel.best_score,
+        conflicting: sel.conflicting,
+        conflict_warning: sel.conflict_warning,
         warnings,
     }
 }
