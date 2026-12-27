@@ -80,7 +80,7 @@ pub fn latin1_str(d: [u8]) -> str fails { std.Malformed } {
         if x < 128u8 {
             b.push_byte(x)
         } else {
-            push_utf8_scalar(mut b, x.to_u64() + 256u64)
+            push_utf8_scalar(mut b, x.to_u64())
         }
     }
     b.to_str()?

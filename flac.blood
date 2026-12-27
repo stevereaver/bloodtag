@@ -24,8 +24,24 @@ pub struct FlacDoc {
     pub warnings: Vec<str>,
 }
 
+fn ascii_upper(s: str) -> str {
+    let out: str = ""
+    for ch in s.chars() {
+        if ch >= 97u32 && ch <= 122u32 {
+            out.push_char(std.text.Char(ch - 32u32))
+        } else {
+            out.push_char(ch)
+        }
+    }
+    out
+}
+
+fn is_vorbis_canonical_key(key: str) -> bool {
+    key == "TITLE" || key == "ARTIST" || key == "ALBUM" || key == "ALBUMARTIST" || key == "COMPOSER" || key == "COMMENT" || key == "GENRE" || key == "TRACKNUMBER" || key == "TRACKTOTAL" || key == "DISCNUMBER" || key == "DISCTOTAL" || key == "DATE" || key == "YEAR" || key == "LYRICS" || key == "UNSYNCEDLYRICS" || key == "LYRIC"
+}
+
 fn is_vorbis_canonical(name: str) -> bool {
-    name == "TITLE" || name == "ARTIST" || name == "ALBUM" || name == "ALBUMARTIST" || name == "COMPOSER" || name == "COMMENT" || name == "GENRE" || name == "TRACKNUMBER" || name == "TRACKTOTAL" || name == "DISCNUMBER" || name == "DISCTOTAL" || name == "DATE" || name == "YEAR" || name == "LYRICS" || name == "UNSYNCEDLYRICS" || name == "LYRIC"
+    is_vorbis_canonical_key(ascii_upper(name))
 }
 
 fn parse_vorbis(body: [u8]) -> (str, Vec<VField>) fails { AppError, std.Malformed } {
@@ -142,6 +158,15 @@ pub fn parse_flac(move data: Vec<u8>) -> FlacDoc fails { AppError, std.Malformed
             let  (v, fs) = parse_vorbis(body.view_of())?
             vendor = v
             fields = fs
+            for i in 0..fields.len() {
+                let  fname: str = fields[i].name.clone()
+                if !is_vorbis_canonical(fname.clone()) {
+                    let  key: str = ascii_upper(fname)
+                    if !unsupported.contains(key.clone()) {
+                        unsupported.push(key)
+                    }
+                }
+            }
         } else if kind == 6u64 {
             let  pic: Picture = parse_picture(body.view_of())?
             pictures.push(pic)
@@ -165,16 +190,17 @@ pub fn parse_flac(move data: Vec<u8>) -> FlacDoc fails { AppError, std.Malformed
 }
 
 fn set_v(mut c: Canonical, name: str, move value: str) {
-    if name == "TITLE" { c.title = .Some(value) }
-    else if name == "ARTIST" { c.artist = .Some(value) }
-    else if name == "ALBUM" { c.album = .Some(value) }
-    else if name == "ALBUMARTIST" { c.album_artist = .Some(value) }
-    else if name == "COMPOSER" { c.composer = .Some(value) }
-    else if name == "COMMENT" { c.comment = .Some(value) }
-    else if name == "GENRE" { c.genre = .Some(value) }
-    else if name == "DATE" { c.date = .Some(value) }
-    else if name == "YEAR" { c.year = .Some(value) }
-    else if name == "LYRICS" || name == "UNSYNCEDLYRICS" || name == "LYRIC" { c.lyrics = .Some(value) }
+    let  key: str = ascii_upper(name)
+    if key == "TITLE" { c.title = .Some(value) }
+    else if key == "ARTIST" { c.artist = .Some(value) }
+    else if key == "ALBUM" { c.album = .Some(value) }
+    else if key == "ALBUMARTIST" { c.album_artist = .Some(value) }
+    else if key == "COMPOSER" { c.composer = .Some(value) }
+    else if key == "COMMENT" { c.comment = .Some(value) }
+    else if key == "GENRE" { c.genre = .Some(value) }
+    else if key == "DATE" { c.date = .Some(value) }
+    else if key == "YEAR" { c.year = .Some(value) }
+    else if key == "LYRICS" || key == "UNSYNCEDLYRICS" || key == "LYRIC" { c.lyrics = .Some(value) }
 }
 
 /// Extracts canonical metadata from parsed FLAC Vorbis comments and pictures.
@@ -184,20 +210,21 @@ pub fn canonical_from_flac(doc: FlacDoc) -> Canonical {
     for i in 0..doc.fields.len() {
         let  name: str = doc.fields[i].name.clone()
         let  value: str = doc.fields[i].value.clone()
-        if name == "TRACKNUMBER" {
+        let  key: str = ascii_upper(name)
+        if key == "TRACKNUMBER" {
             let  (n, t) = parse_pair(value)
             c.track_number = n
             if t.is_some() { c.track_total = t }
-        } else if name == "TRACKTOTAL" {
+        } else if key == "TRACKTOTAL" {
             c.track_total = try { .Some(std.num.parse_u64(value)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
-        } else if name == "DISCNUMBER" {
+        } else if key == "DISCNUMBER" {
             let  (n, t) = parse_pair(value)
             c.disc_number = n
             if t.is_some() { c.disc_total = t }
-        } else if name == "DISCTOTAL" {
+        } else if key == "DISCTOTAL" {
             c.disc_total = try { .Some(std.num.parse_u64(value)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
-        } else if is_vorbis_canonical(name) {
-            set_v(mut c, name, move value)
+        } else if is_vorbis_canonical_key(key) {
+            set_v(mut c, key, move value)
         }
     }
     if c.date.is_none() && c.year.is_some() {
@@ -233,7 +260,7 @@ fn pair_value(n: Option<u64>, total: Option<u64>) -> str {
     }
     match total {
         .Some(v) => {
-            if have { s.push("/") }
+            s.push("/")
             std.text.push_u64(mut s, v)
             have = true
         },
@@ -272,6 +299,14 @@ fn push_v_pair(move fields: Vec<VField>, name: str, n: Option<u64>, total: Optio
     fields
 }
 
+fn push_v_number_total(move fields: Vec<VField>, name: str, total_name: str, n: Option<u64>, total: Option<u64>) -> Vec<VField> {
+    if n.is_some() {
+        push_v_pair(move fields, name, n, total)
+    } else {
+        push_v_num(move fields, total_name, total)
+    }
+}
+
 /// Applies a canonical patch to a FLAC document, preserving unrelated blocks and fields.
 pub fn apply_patch_flac(move doc: FlacDoc, c: Canonical) -> FlacDoc fails { std.NotFound } {
     let  kept_fields: Vec<VField> = []
@@ -289,8 +324,8 @@ pub fn apply_patch_flac(move doc: FlacDoc, c: Canonical) -> FlacDoc fails { std.
     fields = push_v(move fields, "COMPOSER", c.composer.clone())
     fields = push_v(move fields, "COMMENT", c.comment.clone())
     fields = push_v(move fields, "GENRE", c.genre.clone())
-    fields = push_v_pair(move fields, "TRACKNUMBER", c.track_number, c.track_total)
-    fields = push_v_pair(move fields, "DISCNUMBER", c.disc_number, c.disc_total)
+    fields = push_v_number_total(move fields, "TRACKNUMBER", "TRACKTOTAL", c.track_number, c.track_total)
+    fields = push_v_number_total(move fields, "DISCNUMBER", "DISCTOTAL", c.disc_number, c.disc_total)
     let  date_value: Option<str> = if c.date.is_some() { c.date.clone() } else { c.year.clone() }
     fields = push_v(move fields, "DATE", date_value)
     fields = push_v(move fields, "LYRICS", c.lyrics.clone())

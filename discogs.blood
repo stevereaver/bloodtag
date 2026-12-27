@@ -48,19 +48,20 @@ struct DgSearchPage {
     results: Vec<DgSearchHit> = [],
 }
 
-/// A tracklist entry on a release or medium.
+/// A tracklist entry on a release.
 @derive(std.Json)
 pub struct DgTrack {
     pub position: str = "",
     pub title: str = "",
-    @std.Json(rename: "type") pub kind: str = "",
+    @std.Json(rename: "type_") pub kind: str = "",
 }
 
-/// One medium (disc or side) of a release.
+/// One physical format on a release (CD, Vinyl, Digital Media, ...).
 @derive(std.Json)
-pub struct DgMedium {
-    pub positions: Vec<str> = [],
-    pub tracklist: Option<Vec<DgTrack>> = .None,
+pub struct DgFormat {
+    pub name: str = "",
+    pub qty: str = "",
+    pub descriptions: Vec<str> = [],
 }
 
 /// A label entry on a release.
@@ -76,10 +77,11 @@ pub struct DgRelease {
     pub title: str = "",
     pub artists: Vec<DgArtist> = [],
     pub released: str = "",
+    pub year: Option<u64> = .None,
     pub genres: Vec<str> = [],
     pub styles: Vec<str> = [],
     pub tracklist: Vec<DgTrack> = [],
-    pub media: Vec<DgMedium> = [],
+    pub formats: Vec<DgFormat> = [],
     pub labels: Vec<DgLabel> = [],
     pub uri: str = "",
 }
@@ -232,29 +234,212 @@ fn is_audio_track(t: DgTrack) -> bool {
     t.kind == "" || t.kind == "track"
 }
 
-/// Finds the file's track inside one medium's tracklist. Returns the hit or none.
-fn match_in_tracks(tracks: Vec<DgTrack>, want: str, disc: u64, disc_total: u64) -> Option<DgTrackHit> {
-    let w: str = norm_track(want)
-    if w.len == 0u64 { return .None }
-    let best: Option<DgTrackHit> = .None
-    let best_score: u64 = 0u64
-    let number: u64 = 0u64
-    let total: u64 = 0u64
-    for i in 0..tracks.len() {
-        let t: DgTrack = tracks[i].clone()
-        if is_audio_track(t) {
-            total += 1u64
+fn char_digit(ch: u32) -> Option<u64> {
+    if ch >= 48u32 && ch <= 57u32 {
+        .Some(ch.to_u64() - 48u64)
+    } else {
+        .None
+    }
+}
+
+fn numeric_position(s: str) -> Option<u64> {
+    if s.len == 0u64 { return .None }
+    let v: u64 = 0u64
+    for ch in s.chars() {
+        match char_digit(ch) {
+            .Some(d) => v = v * 10u64 + d,
+            .None => return .None,
         }
     }
-    for i in 0..tracks.len() {
-        let t: DgTrack = tracks[i].clone()
+    .Some(v)
+}
+
+fn first_number(s: str) -> Option<u64> {
+    let v: u64 = 0u64
+    let in_num: bool = false
+    for ch in s.chars() {
+        match char_digit(ch) {
+            .Some(d) => {
+                v = v * 10u64 + d
+                in_num = true
+            },
+            .None => {
+                if in_num { return .Some(v) }
+            },
+        }
+    }
+    if in_num { .Some(v) } else { .None }
+}
+
+fn explicit_disc(pos: str) -> Option<u64> {
+    let digits: str = ""
+    let seen_sep: bool = false
+    for ch in pos.chars() {
+        if ch == 45u32 || ch == 46u32 {
+            seen_sep = true
+            break
+        }
+        match char_digit(ch) {
+            .Some(_) => digits.push_char(ch),
+            .None => (),
+        }
+    }
+    if !seen_sep { return .None }
+    numeric_position(digits)
+}
+
+fn side_disc(pos: str) -> Option<u64> {
+    if pos.len == 0u64 { return .None }
+    let first: u32 = 0u32
+    let rest_digits: bool = true
+    let idx: u64 = 0u64
+    for ch in pos.chars() {
+        if idx == 0u64 {
+            let u: u32 = ch
+            if u >= 97u32 && u <= 122u32 { u -= 32u32 }
+            if u < 65u32 || u > 90u32 { return .None }
+            first = u
+        } else {
+            match char_digit(ch) {
+                .Some(_) => (),
+                .None => {
+                    rest_digits = false
+                    break
+                },
+            }
+        }
+        idx += 1u64
+    }
+    if !rest_digits || first == 0u32 { return .None }
+    .Some(((first - 65u32).to_u64() / 2u64) + 1u64)
+}
+
+fn heading_disc(title: str) -> Option<u64> {
+    let t: str = std.text.lower(std.text.trim(title))
+    if !(t.starts_with("disc") || t.starts_with("disk") || t.starts_with("cd")) {
+        return .None
+    }
+    first_number(t)
+}
+
+fn format_is_audio(name: str) -> bool {
+    let n: str = std.text.lower(name)
+    if n.contains("box") || n.contains("video") || n.contains("vhs") || n.contains("laser")
+        || n.contains("book") || n.contains("poster") || n.contains("shirt") || n.contains("card")
+        || n.contains("slipcase") || n.contains("jewel") || n.contains("digipak") || n.contains("foldout")
+        || n.contains("sticker") {
+        return false
+    }
+    true
+}
+
+fn format_qty(f: DgFormat) -> u64 {
+    match numeric_position(f.qty) {
+        .Some(v) => v,
+        .None => 1u64,
+    }
+}
+
+fn audio_format_total(rel: DgRelease) -> u64 {
+    let total: u64 = 0u64
+    for f in rel.formats {
+        if format_is_audio(f.name) {
+            total += format_qty(f)
+        }
+    }
+    total
+}
+
+/// Assigns each audio track in the flat Discogs tracklist to a disc number.
+/// Handles `disc-track` positions, vinyl side letters, numeric restarts, and
+/// explicit "Disc N"/"CD N" headings. Returns assignments and the disc total.
+fn disc_assignments(rel: DgRelease) -> (Vec<u64>, u64) {
+    let fmt_total: u64 = audio_format_total(rel)
+    let discs: Vec<u64> = []
+    let cur: u64 = 1u64
+    let last: u64 = 0u64
+    let have_last: bool = false
+    let maxd: u64 = 0u64
+    for t in rel.tracklist {
+        if t.kind == "heading" {
+            match heading_disc(t.title) {
+                .Some(d) => {
+                    cur = d
+                    last = 0u64
+                    have_last = false
+                },
+                .None => (),
+            }
+            continue
+        }
         if !is_audio_track(t) { continue }
-        number += 1u64
+        let d: u64 = cur
+        match explicit_disc(t.position) {
+            .Some(x) => {
+                cur = x
+                d = x
+                last = 0u64
+                have_last = false
+            },
+            .None => {
+                match side_disc(t.position) {
+                    .Some(x) => {
+                        cur = x
+                        d = x
+                        last = 0u64
+                        have_last = false
+                    },
+                    .None => {
+                        match numeric_position(t.position) {
+                            .Some(n) => {
+                                if have_last && n <= last { cur += 1u64 }
+                                last = n
+                                have_last = true
+                                d = cur
+                            },
+                            .None => d = cur,
+                        }
+                    },
+                }
+            },
+        }
+        let dd: u64 = if fmt_total == 1u64 { 1u64 } else { d }
+        discs.push(dd)
+        if dd > maxd { maxd = dd }
+    }
+    let total: u64 = if fmt_total > maxd { fmt_total } else { maxd }
+    (discs, total)
+}
+
+/// Locates the file's track in the release's flat tracklist. Track numbers are
+/// per-disc audio ordinals; headings and index entries are not counted.
+fn match_release_track(rel: DgRelease, title: str) -> Option<DgTrackHit> {
+    let w: str = norm_track(title)
+    if w.len == 0u64 { return .None }
+    let (discs, disc_total): (Vec<u64>, u64) = disc_assignments(rel)
+    let best: Option<DgTrackHit> = .None
+    let best_score: u64 = 0u64
+    let ai: u64 = 0u64
+    for t in rel.tracklist {
+        if !is_audio_track(t) { continue }
+        ai += 1u64
+        let disc: u64 = if ai <= discs.len() { discs[ai - 1u64] } else { 1u64 }
         let s: u64 = track_score(w, norm_track(t.title))
         if s > best_score {
+            let ord: u64 = 0u64
+            let total: u64 = 0u64
+            let k: u64 = 0u64
+            for u in rel.tracklist {
+                if !is_audio_track(u) { continue }
+                k += 1u64
+                if k <= discs.len() && discs[k - 1u64] == disc {
+                    total += 1u64
+                    if k <= ai { ord += 1u64 }
+                }
+            }
             best_score = s
             best = .Some(DgTrackHit {
-                number,
+                number: ord,
                 total,
                 disc,
                 disc_total,
@@ -263,92 +448,7 @@ fn match_in_tracks(tracks: Vec<DgTrack>, want: str, disc: u64, disc_total: u64) 
             })
         }
     }
-    best
-}
-
-/// Locates the file's track on the release. Prefers per-medium tracklists;
-/// falls back to the top-level tracklist segmented by medium sizes.
-fn match_release_track(rel: DgRelease, title: str) -> Option<DgTrackHit> {
-    if title.len == 0u64 || rel.media.len() == 0u64 {
-        if rel.media.len() == 0u64 {
-            return match_in_tracks(rel.tracklist, title, 0u64, 0u64)
-        }
-        return .None
-    }
-    let disc_total: u64 = rel.media.len()
-    for i in 0..rel.media.len() {
-        let m: DgMedium = rel.media[i].clone()
-        match m.tracklist {
-            .Some(tracks) => {
-                let hit: Option<DgTrackHit> = match_in_tracks(tracks, title, i + 1u64, disc_total)
-                if hit.is_some() { return hit }
-            },
-            .None => (),
-        }
-    }
-    // Fallback: segment the flat tracklist by each medium's position count.
-    let w: str = norm_track(title)
-    if w.len == 0u64 { return .None }
-    let offset: u64 = 0u64
-    for i in 0..rel.media.len() {
-        let m: DgMedium = rel.media[i].clone()
-        let seg: u64 = if m.positions.len() > 0u64 {
-            m.positions.len()
-        } else {
-            match m.tracklist {
-                .Some(tl) => tl.len(),
-                .None => 0u64,
-            }
-        }
-        if seg == 0u64 { continue }
-        let end: u64 = offset + seg
-        if end > rel.tracklist.len() { break }
-        // Score tracks inside this segment only.
-        let best_local: u64 = 0u64
-        let best_idx: u64 = std.u64.MAX
-        let j: u64 = offset
-        while j < end {
-            let t: DgTrack = rel.tracklist[j].clone()
-            if is_audio_track(t) {
-                let s: u64 = track_score(w, norm_track(t.title))
-                if s > best_local {
-                    best_local = s
-                    best_idx = j
-                }
-            }
-            j += 1u64
-        }
-        if best_idx != std.u64.MAX {
-            // Rank among audio tracks in the segment for the track number.
-            let number: u64 = 0u64
-            let k: u64 = offset
-            while k <= best_idx {
-                let t: DgTrack = rel.tracklist[k].clone()
-                if is_audio_track(t) {
-                    number += 1u64
-                }
-                k += 1u64
-            }
-            // Total = audio tracks in whole segment.
-            let seg_total: u64 = 0u64
-            k = offset
-            while k < end {
-                if is_audio_track(rel.tracklist[k].clone()) { seg_total += 1u64 }
-                k += 1u64
-            }
-            let t: DgTrack = rel.tracklist[best_idx].clone()
-            return .Some(DgTrackHit {
-                number,
-                total: seg_total,
-                disc: i + 1u64,
-                disc_total,
-                title: t.title.clone(),
-                position: t.position.clone(),
-            })
-        }
-        offset = end
-    }
-    .None
+    if best_score == 0u64 { .None } else { best }
 }
 
 fn join_strs(items: Vec<str>, sep: str) -> str {
@@ -389,6 +489,21 @@ fn opt_empty(o: Option<u64>) -> bool {
     o.is_none()
 }
 
+/// Effective release date: Discogs `released`, falling back to integer `year`.
+fn release_date(rel: DgRelease) -> str {
+    if rel.released.len > 0u64 {
+        return rel.released.clone()
+    }
+    match rel.year {
+        .Some(y) => {
+            let s: str = ""
+            std.text.push_u64(mut s, y)
+            s
+        },
+        .None => "",
+    }
+}
+
 /// Builds a patch containing only fields that are empty in `c`, filled from the
 /// Discogs release. Returns the patch and the list of filled field names.
 fn dg_build_patch(c: Canonical, rel: DgRelease, hit: Option<DgTrackHit>) -> (Patch, Vec<str>) {
@@ -426,14 +541,15 @@ fn dg_build_patch(c: Canonical, rel: DgRelease, hit: Option<DgTrackHit>) -> (Pat
         p.album = .Some(rel.title.clone())
         filled.push("album")
     }
-    if rel.released.len > 0u64 {
+    let released: str = release_date(rel)
+    if released.len > 0u64 {
         if field_empty(c, "date") {
-            p.date = .Some(rel.released.clone())
+            p.date = .Some(released.clone())
             filled.push("date")
         }
         if field_empty(c, "year") {
             let y: str = ""
-            for ch in rel.released.chars() {
+            for ch in released.chars() {
                 if y.len() >= 4u64 { break }
                 y.push_char(ch)
             }

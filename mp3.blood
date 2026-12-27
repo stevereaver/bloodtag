@@ -29,8 +29,12 @@ fn is_canonical_id(id: str) -> bool {
     id == "COMM" || id == "USLT" || id == "APIC" || id == LEGACY_YEAR
 }
 
-fn frame_flag_safe(flags: u64) -> bool {
-    flags & 12u64 == 0u64 && flags & 16u64 == 0u64
+fn frame_flag_safe(flags: u64, major: u64) -> bool {
+    if major == 3u64 {
+        flags & 0xE0u64 == 0u64
+    } else {
+        flags & 0x4Fu64 == 0u64
+    }
 }
 
 fn split_id3v1(move data: Vec<u8>) -> (Vec<u8>, Option<Vec<u8>>) {
@@ -47,6 +51,10 @@ fn split_id3v1(move data: Vec<u8>) -> (Vec<u8>, Option<Vec<u8>>) {
 pub fn parse_mp3(move data: Vec<u8>) -> Mp3Doc fails { AppError, std.Malformed } {
     let (body, v1) = split_id3v1(move data)
     if body.len() < 10u64 || body[0u64] != 73u8 || body[1u64] != 68u8 || body[2u64] != 51u8 {
+        let v1_only: bool = body.len() == 0u64 && v1.is_some()
+        if !v1_only && (body.len() < 2u64 || body[0u64] != 255u8 || body[1u64] & 224u8 != 224u8) {
+            fail AppError { code: "unsupported", message: "not an MP3 stream" }
+        }
         return Mp3Doc { has_tag: false, major: 0u64, flags: 0u64, frames: [], audio: body, id3v1: v1, unsupported: [], warnings: [] }
     }
     let major: u64 = body[3u64].to_u64()
@@ -81,8 +89,8 @@ pub fn parse_mp3(move data: Vec<u8>) -> Mp3Doc fails { AppError, std.Malformed }
         let id: str = ascii4(body, pos)?
         let fsize: u64 = if major == 4u64 { synchsafe(body, pos + 4u64) } else { be32(body, pos + 4u64) }
         let fflags: u64 = be16(body, pos + 8u64)
-        if !frame_flag_safe(fflags) {
-            fail AppError { code: "unsupported", message: "ID3 frame compression, encryption, or grouping is not supported" }
+        if !frame_flag_safe(fflags, major) {
+            fail AppError { code: "unsupported", message: "ID3 frame compression, encryption, unsynchronisation, or grouping is not supported" }
         }
         let bend: u64 = pos + 10u64 + fsize
         if bend > tag_end {
@@ -340,12 +348,8 @@ fn latin1_field(s: str, width: u64) -> Vec<u8> {
     for ch in s.chars() {
         if n >= width { break }
         if ch <= 255u64 {
-            let t: str = std.text.from_scalar(ch)
-            let bs: Vec<u8> = std.bytes.of_str(t)
-            if bs.len() > 0u64 {
-                out.push(bs[0])
-                n += 1u64
-            }
+            out.push(ch.to_u8())
+            n += 1u64
         } else {
             out.push(63u8)
             n += 1u64
@@ -380,11 +384,11 @@ fn sync_id3v1(v1: Vec<u8>, c: Canonical) -> Vec<u8> fails { std.NotFound } {
     let next = put_id3v1_field(move next, 63u64, c.album.clone(), 30u64)?
     let year_value: Option<str> = if c.year.is_some() { c.year.clone() } else { c.date.clone() }
     let next = put_id3v1_field(move next, 93u64, year_value, 4u64)?
-    let next = put_id3v1_field(move next, 97u64, c.comment.clone(), 28u64)?
+    let next = put_id3v1_field(move next, 97u64, c.comment.clone(), 30u64)?
     match c.genre.clone() {
         .Some(g) => {
             let n: u64 = try { std.num.parse_u64(g)? } catch { std.Malformed { .. } => 255u64, std.Overflow { .. } => 255u64 }
-            if n <= 255u64 { next.set(125u64, n.to_u8())? }
+            if n <= 255u64 { next.set(127u64, n.to_u8())? }
         },
         .None => (),
     }

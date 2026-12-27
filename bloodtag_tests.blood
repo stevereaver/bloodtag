@@ -43,13 +43,13 @@ fn test_vorbis_body() -> Vec<u8> {
     push_le32(mut w, vendor.len())
     w.push_bytes(vendor)
     push_le32(mut w, 3u64)
-    let e1: Vec<u8> = std.bytes.of_str("TITLE=Song")
+    let e1: Vec<u8> = std.bytes.of_str("title=Song")
     push_le32(mut w, e1.len())
     w.push_bytes(e1)
-    let e2: Vec<u8> = std.bytes.of_str("ARTIST=Someone")
+    let e2: Vec<u8> = std.bytes.of_str("artist=Someone")
     push_le32(mut w, e2.len())
     w.push_bytes(e2)
-    let e3: Vec<u8> = std.bytes.of_str("TRACKNUMBER=2/9")
+    let e3: Vec<u8> = std.bytes.of_str("tracknumber=2/9")
     push_le32(mut w, e3.len())
     w.push_bytes(e3)
     w.into_vec()
@@ -141,9 +141,43 @@ test "parse_pair splits number/total" {
 
 test "latin1 and utf16 decode" {
     let s: str = latin1_str(b"caf\xe9")?
-    assert s.len() > 0u64
+    assert s == "café"
     let u: str = utf16_str(b"\xff\xfeH\x00i\x00", false)?
     assert u == "Hi"
+}
+
+test "pair_value emits leading slash for total-only" {
+    assert pair_value(.None, .Some(12u64)) == "/12"
+    assert pair_value(.Some(3u64), .Some(12u64)) == "3/12"
+}
+
+test "frame_flag_safe rejects v2.3 and v2.4 unsafe flags" {
+    assert !frame_flag_safe(0x0080u64, 3u64)
+    assert !frame_flag_safe(0x0040u64, 3u64)
+    assert !frame_flag_safe(0x0020u64, 3u64)
+    assert !frame_flag_safe(0x0040u64, 4u64)
+    assert !frame_flag_safe(0x0008u64, 4u64)
+    assert !frame_flag_safe(0x0004u64, 4u64)
+    assert !frame_flag_safe(0x0002u64, 4u64)
+    assert !frame_flag_safe(0x0001u64, 4u64)
+    assert frame_flag_safe(0x0000u64, 3u64)
+    assert frame_flag_safe(0x4000u64, 4u64)
+}
+
+test "sync_id3v1 writes latin1 title and genre byte" {
+    let v1: Vec<u8> = []
+    for i in 0..128u64 { v1.push(0u8) }
+    v1.set(0u64, 84u8)?
+    v1.set(1u64, 65u8)?
+    v1.set(2u64, 71u8)?
+    let c: Canonical = std.Default.default()
+    c.title = .Some("Café")
+    c.genre = .Some("17")
+    let out: Vec<u8> = sync_id3v1(v1, c)?
+    assert out[3u64] == 67u8
+    assert out[6u64] == 0xE9u8
+    assert out[125u64] == 0u8
+    assert out[127u64] == 17u8
 }
 
 fn dg_track(position: str, title: str) -> DgTrack {
@@ -163,23 +197,9 @@ fn dg_tracks1() -> Vec<DgTrack> {
     v
 }
 
-fn dg_positions_a() -> Vec<str> {
-    let v: Vec<str> = []
-    v.push("A1")
-    v.push("A2")
-    v
-}
-
-fn dg_positions_12() -> Vec<str> {
-    let v: Vec<str> = []
-    v.push("1")
-    v.push("2")
-    v
-}
-
-fn dg_media1() -> Vec<DgMedium> {
-    let v: Vec<DgMedium> = []
-    v.push(DgMedium { positions: dg_positions_a(), tracklist: .None })
+fn dg_formats_cd() -> Vec<DgFormat> {
+    let v: Vec<DgFormat> = []
+    v.push(DgFormat { name: "CD".clone(), qty: "1".clone(), descriptions: [] })
     v
 }
 
@@ -207,10 +227,11 @@ fn dg_release_fixture() -> DgRelease {
         title: "Wish You Were Here",
         artists: dg_vec1(),
         released: "1975-09-12",
+        year: .None,
         genres: dg_strvec1(),
         styles: dg_strvec2(),
         tracklist: dg_tracks1(),
-        media: dg_media1(),
+        formats: dg_formats_cd(),
         labels: dg_labels1(),
         uri: "https://www.discogs.com/release/7",
     }
@@ -221,7 +242,7 @@ test "norm_track lowercases and collapses spaces" {
     assert norm_track("Song") == "song"
 }
 
-test "match_release_track finds track via media positions fallback" {
+test "match_release_track finds track in flat tracklist" {
     let rel: DgRelease = dg_release_fixture()
     let hit: Option<DgTrackHit> = match_release_track(rel, "Welcome to the Machine")
     assert hit.is_some()
@@ -232,28 +253,22 @@ test "match_release_track finds track via media positions fallback" {
     assert h.disc_total == 1u64
 }
 
-test "match_release_track prefers per-medium tracklists" {
+test "match_release_track assigns discs from positions and formats" {
     let rel: DgRelease = dg_release_fixture()
-    let media: Vec<DgMedium> = []
-    let tl1: Vec<DgTrack> = []
-    tl1.push(dg_track("1", "One"))
-    tl1.push(dg_track("2", "Two"))
-    let tl2: Vec<DgTrack> = []
-    tl2.push(dg_track("1", "Three"))
-    tl2.push(dg_track("2", "Four"))
-    media.push(DgMedium { positions: dg_positions_12(), tracklist: .Some(tl1) })
-    media.push(DgMedium { positions: dg_positions_12(), tracklist: .Some(tl2) })
-    rel.media = media
+    let fmts: Vec<DgFormat> = []
+    fmts.push(DgFormat { name: "CD".clone(), qty: "2".clone(), descriptions: [] })
+    rel.formats = fmts
     let flat: Vec<DgTrack> = []
-    flat.push(dg_track("1", "One"))
-    flat.push(dg_track("2", "Two"))
-    flat.push(dg_track("1", "Three"))
-    flat.push(dg_track("2", "Four"))
+    flat.push(dg_track("1-1", "One"))
+    flat.push(dg_track("1-2", "Two"))
+    flat.push(dg_track("2-1", "Three"))
+    flat.push(dg_track("2-2", "Four"))
     rel.tracklist = flat
     let hit: Option<DgTrackHit> = match_release_track(rel, "four")
     assert hit.is_some()
     let h: DgTrackHit = hit.unwrap_or(DgTrackHit { number: 0u64, total: 0u64, disc: 0u64, disc_total: 0u64, title: "", position: "" })
     assert h.number == 2u64
+    assert h.total == 2u64
     assert h.disc == 2u64
     assert h.disc_total == 2u64
 }
@@ -319,7 +334,7 @@ test "merge_patches prefers explicit patch fields" {
         disc_number: .None, disc_total: .None, date: .None, year: .None, lyrics: .None,
         pictures: .None, clear: .Some(dg_clear2()),
     }
-    let m: Patch = merge_patches(dg, user)
+    let m: Patch = merge_patches(mut dg, user)
     assert m.title == .Some("User Title")
     assert m.artist == .Some("DG Artist")
     assert m.album == .Some("DG Album")
@@ -334,7 +349,7 @@ test "merge_patches prefers explicit patch fields" {
 test "dg_lookup picks earliest release and fills patch" {
     provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
         http.ClientStubCtrl.on_get("/database/search", 200, "{\"results\":[{\"id\":42,\"type\":\"release\",\"title\":\"Later\",\"year\":\"1999\"},{\"id\":7,\"type\":\"release\",\"title\":\"Earlier\",\"year\":\"1975\"}]}")
-        http.ClientStubCtrl.on_get("/releases/7", 200, "{\"id\":7,\"title\":\"Wish You Were Here\",\"artists\":[{\"name\":\"Pink Floyd\"}],\"released\":\"1975-09-12\",\"genres\":[\"Rock\"],\"styles\":[\"Progressive Rock\"],\"tracklist\":[{\"position\":\"A1\",\"title\":\"Shine On You Crazy Diamond\",\"type\":\"track\"},{\"position\":\"A2\",\"title\":\"Welcome to the Machine\",\"type\":\"track\"}],\"media\":[{\"positions\":[\"A1\",\"A2\"]}],\"labels\":[{\"catno\":\"EMA 767\"}],\"uri\":\"https://www.discogs.com/release/7\"}")
+        http.ClientStubCtrl.on_get("/releases/7", 200, "{\"id\":7,\"title\":\"Wish You Were Here\",\"artists\":[{\"name\":\"Pink Floyd\"}],\"released\":\"1975-09-12\",\"genres\":[\"Rock\"],\"styles\":[\"Progressive Rock\"],\"tracklist\":[{\"position\":\"A1\",\"title\":\"Shine On You Crazy Diamond\",\"type_\":\"track\"},{\"position\":\"A2\",\"title\":\"Welcome to the Machine\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"CD\",\"qty\":\"1\"}],\"labels\":[{\"catno\":\"EMA 767\"}],\"uri\":\"https://www.discogs.com/release/7\"}")
         let c: Canonical = std.Default.default()
         c.title = .Some("Welcome to the Machine")
         let gate: RateGate = rate_gate_new(0u64)

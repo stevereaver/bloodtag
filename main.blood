@@ -48,16 +48,20 @@ fn path_exists(path: str) -> bool needs { std.sys.Fs } {
 }
 
 fn detect_format(path: str, data: [u8]) -> str fails { AppError } {
-    if path.ends_with(".flac") { return "flac" }
-    if path.ends_with(".mp3") { return "mp3" }
     if data.len() >= 4u64 && data[0u64] == 102u8 && data[1u64] == 76u8 && data[2u64] == 65u64 && data[3u64] == 67u64 {
         return "flac"
     }
     if data.len() >= 3u64 && data[0u64] == 73u8 && data[1u64] == 68u8 && data[2u64] == 51u8 {
         return "mp3"
     }
-    if data.len() >= 2u64 && data[0u64] & 224u8 == 224u8 {
+    if data.len() >= 2u64 && data[0u64] == 255u8 && data[1u64] & 224u8 == 224u8 {
         return "mp3"
+    }
+    if path.ends_with(".mp3") && data.len() == 128u64 && data[0u64] == 84u8 && data[1u64] == 65u8 && data[2u64] == 71u8 {
+        return "mp3"
+    }
+    if path.ends_with(".flac") {
+        return "flac"
     }
     fail AppError { code: "unsupported", message: "unrecognized file format (expected MP3 or FLAC)" }
 }
@@ -202,12 +206,13 @@ fn inspect_bytes(file: str, move data: Vec<u8>, command: str) -> TagOk fails { A
     } else {
         let doc: Mp3Doc = p_mp3(move data)?
         let c: Canonical = c_mp3(doc)?
+        let version: Option<str> = if doc.has_tag { .Some(version_str(doc.major)) } else { .None }
         TagOk {
             ok: true,
             command: command.clone(),
             file: file.clone(),
             format,
-            version: .Some(version_str(doc.major)),
+            version,
             id3v1: .Some(doc.id3v1.is_some()),
             fields: fields_out(c),
             pictures: pictures_out(c),
@@ -283,48 +288,50 @@ fn prepare_set(path: str, move p: Patch) -> Prep needs { std.sys.Fs } fails { Ap
     if format == "flac" {
         let doc: FlacDoc = p_flac(move data)?
         let c0: Canonical = canonical_from_flac(doc)
-        let raw: Vec<RawItem> = flac_raw(doc)
-        let unsupported: Vec<str> = doc.unsupported.clone()
-        let warnings: Vec<str> = doc.warnings.clone()
         let patched: Canonical = apply_patch(move c0, move p, pics)?
         let next: Canonical = derive_fields(patched)
         let doc2: FlacDoc = ap_flac(move doc, next)?
         let bytes: Vec<u8> = s_flac(move doc2)
+        let vok: bool = verify_bytes(format.clone(), bytes.clone(), next.clone())?
+        if !vok {
+            fail AppError { code: "verify_failed", message: "candidate metadata failed verification" }
+        }
+        let post: TagOk = inspect_bytes(path, bytes.clone(), "set")?
         Prep {
             bytes,
             format,
-            canonical: next.clone(),
-            fields: fields_out(next),
-            pictures: pictures_out(next),
-            raw,
-            unsupported,
-            warnings,
-            version: .None,
-            id3v1: .None,
+            canonical: next,
+            fields: post.fields,
+            pictures: post.pictures,
+            raw: post.raw,
+            unsupported: post.unsupported,
+            warnings: post.warnings,
+            version: post.version,
+            id3v1: post.id3v1,
         }
     } else {
         let doc: Mp3Doc = p_mp3(move data)?
         let c0: Canonical = c_mp3(doc)?
-        let raw: Vec<RawItem> = mp3_raw(doc)
-        let unsupported: Vec<str> = doc.unsupported.clone()
-        let warnings: Vec<str> = doc.warnings.clone()
-        let version: Option<str> = .Some(version_str(doc.major))
-        let v1: Option<bool> = .Some(doc.id3v1.is_some())
         let patched: Canonical = apply_patch(move c0, move p, pics)?
         let next: Canonical = derive_fields(patched)
         let doc2: Mp3Doc = apply_patch_mp3(move doc, next)
         let bytes: Vec<u8> = s_mp3(move doc2, next.clone())?
+        let vok: bool = verify_bytes(format.clone(), bytes.clone(), next.clone())?
+        if !vok {
+            fail AppError { code: "verify_failed", message: "candidate metadata failed verification" }
+        }
+        let post: TagOk = inspect_bytes(path, bytes.clone(), "set")?
         Prep {
             bytes,
             format,
-            canonical: next.clone(),
-            fields: fields_out(next),
-            pictures: pictures_out(next),
-            raw,
-            unsupported,
-            warnings,
-            version,
-            id3v1: v1,
+            canonical: next,
+            fields: post.fields,
+            pictures: post.pictures,
+            raw: post.raw,
+            unsupported: post.unsupported,
+            warnings: post.warnings,
+            version: post.version,
+            id3v1: post.id3v1,
         }
     }
 }
@@ -500,7 +507,7 @@ fn discogs_match_out(l: DgLookup) -> DiscogsMatch {
         release_id: l.release.id,
         title: l.release.title.clone(),
         artists: artist_names(l.release),
-        released: l.release.released.clone(),
+        released: release_date(l.release),
         uri: l.release.uri.clone(),
         track,
         track_position: pos,
@@ -581,14 +588,32 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
                 .Some(t) => t.clone(),
                 .None => "",
             }
-            let canon: Canonical = try { read_canonical(item_file.clone())? } catch {
+            let canon0: Canonical = try { read_canonical(item_file.clone())? } catch {
                 e => return emit_error("batch", .Some(item_file.clone()), e.code.clone(), e.message.clone()),
             }
-            let lookup: DgLookup = try { dg_lookup(mut gate, token, canon)? } catch {
+            let seed: Canonical = try { apply_scalar_patch(canon0, patch.clone())? } catch {
                 e => return emit_error("batch", .Some(item_file.clone()), e.code.clone(), e.message.clone()),
             }
-            dg_match = .Some(discogs_match_out(lookup))
-            merge_patches(lookup.patch, patch)
+            let lookup: DgLookup = try { dg_lookup(mut gate, token, seed)? } catch {
+                e => return emit_error("batch", .Some(item_file.clone()), e.code.clone(), e.message.clone()),
+            }
+            let dm: DiscogsMatch = discogs_match_out(lookup)
+            let user_clear: Option<Vec<str>> = patch.clear.clone()
+            let merged: Patch = merge_patches(mut lookup.patch, patch)
+            match user_clear {
+                .Some(names) => {
+                    let kept: Vec<str> = []
+                    for f in dm.filled.clone() {
+                        if !names.contains(f.clone()) {
+                            kept.push(f.clone())
+                        }
+                    }
+                    dm.filled = kept
+                },
+                .None => (),
+            }
+            dg_match = .Some(dm)
+            merged
         } else {
             patch
         }
@@ -644,14 +669,29 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
     try { emit_json(out)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
 }
 
+fn usage_text() -> str {
+    let s: str = "usage: bloodtag <get|set|validate|batch|discogs> [options] <file>"
+    s.push("\n  get FILE | validate FILE                        inspect tags (JSON on stdout)")
+    s.push("\n  set FILE [--dry-run] [--force] [--no-backup]   patch from JSON on stdin")
+    s.push("\n  batch MANIFEST                                 apply manifest operations")
+    s.push("\n  discogs FILE [--token T] [--interval-ms N] [--dry-run] [--force] [--no-backup]")
+    s.push("\n      look up the release on Discogs and fill empty fields (token: --token, discogs.token, or DISCOGS_TOKEN)")
+    s.push("\n")
+    s
+}
+
 fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: bloodtag <get|set|validate|batch|discogs> [options] <file>")
-    std.sys.Stdio.eprintln("  get FILE | validate FILE                        inspect tags (JSON on stdout)")
-    std.sys.Stdio.eprintln("  set FILE [--dry-run] [--force] [--no-backup]   patch from JSON on stdin")
-    std.sys.Stdio.eprintln("  batch MANIFEST                                 apply manifest operations")
-    std.sys.Stdio.eprintln("  discogs FILE [--token T] [--interval-ms N] [--dry-run] [--force] [--no-backup]")
-    std.sys.Stdio.eprintln("      look up the release on Discogs and fill empty fields (token: --token, discogs.token, or DISCOGS_TOKEN)")
+    std.sys.Stdio.eprintln(usage_text())
     2u8
+}
+
+fn usage_help() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(usage_text())?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
 }
 
 pub fn main() -> u8 {
@@ -659,72 +699,115 @@ pub fn main() -> u8 {
         std.sys.Process.ignore_sigpipe()
         let args: Vec<str> = std.os.args()
         if args.len() < 1u64 {
-            return usage()
+            usage()
+            return emit_error("bloodtag", .None, "bad_request", "missing command")
         }
         let command: str = args[0].clone()
+        if command == "--help" || command == "-h" || command == "help" {
+            return usage_help()
+        }
         if command == "get" || command == "validate" {
             if args.len() < 2u64 { return usage() }
+            if args.len() > 2u64 {
+                return emit_error(command, .Some(args[1].clone()), "bad_request", "unexpected argument")
+            }
             return cmd_inspect(args[1].clone(), command)
         }
         if command == "set" {
-            if args.len() < 2u64 { return usage() }
+            let file: Option<str> = .None
             let dry: bool = false
             let force: bool = false
             let no_backup: bool = false
-            for i in 2u64..args.len() {
-                if args[i] == "--dry-run" { dry = true }
-                else if args[i] == "--force" { force = true }
-                else if args[i] == "--no-backup" { no_backup = true }
-                else {
-                    return emit_error("set", .Some(args[1].clone()), "bad_request", "unknown option")
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a: str = args[i].clone()
+                if a == "--dry-run" {
+                    dry = true
+                    i += 1u64
+                } else if a == "--force" {
+                    force = true
+                    i += 1u64
+                } else if a == "--no-backup" {
+                    no_backup = true
+                    i += 1u64
+                } else if a.starts_with("--") {
+                    return emit_error("set", file.clone(), "bad_request", "unknown option")
+                } else {
+                    match file {
+                        .Some(_) => return emit_error("set", file.clone(), "bad_request", "unexpected argument"),
+                        .None => {
+                            file = .Some(a)
+                            i += 1u64
+                        },
+                    }
                 }
             }
-            return cmd_set(args[1].clone(), dry, force, no_backup)
+            let file: str = match file {
+                .Some(f) => f,
+                .None => return usage(),
+            }
+            return cmd_set(file, dry, force, no_backup)
         }
         if command == "batch" {
             if args.len() < 2u64 { return usage() }
+            if args.len() > 2u64 {
+                return emit_error("batch", .Some(args[1].clone()), "bad_request", "unexpected argument")
+            }
             return cmd_batch(args[1].clone())
         }
         if command == "discogs" {
-            if args.len() < 2u64 { return usage() }
+            let file: Option<str> = .None
             let token: Option<str> = .None
             let interval_ms: u64 = DG_DEFAULT_INTERVAL_MS
             let dry: bool = false
             let force: bool = false
             let no_backup: bool = false
-            let i: u64 = 2u64
+            let i: u64 = 1u64
             while i < args.len() {
-                if args[i] == "--dry-run" {
+                let a: str = args[i].clone()
+                if a == "--dry-run" {
                     dry = true
                     i += 1u64
-                } else if args[i] == "--force" {
+                } else if a == "--force" {
                     force = true
                     i += 1u64
-                } else if args[i] == "--no-backup" {
+                } else if a == "--no-backup" {
                     no_backup = true
                     i += 1u64
-                } else if args[i] == "--token" {
+                } else if a == "--token" {
                     if i + 1u64 >= args.len() {
-                        return emit_error("discogs", .Some(args[1].clone()), "bad_request", "--token requires a value")
+                        return emit_error("discogs", file.clone(), "bad_request", "--token requires a value")
                     }
                     token = .Some(args[i + 1u64].clone())
                     i += 2u64
-                } else if args[i] == "--interval-ms" {
+                } else if a == "--interval-ms" {
                     if i + 1u64 >= args.len() {
-                        return emit_error("discogs", .Some(args[1].clone()), "bad_request", "--interval-ms requires a value")
+                        return emit_error("discogs", file.clone(), "bad_request", "--interval-ms requires a value")
                     }
                     interval_ms = try {
                         std.num.parse_u64(args[i + 1u64])?
                     } catch {
-                        std.Malformed { .. } => return emit_error("discogs", .Some(args[1].clone()), "bad_request", "--interval-ms must be a number"),
-                        std.Overflow { .. } => return emit_error("discogs", .Some(args[1].clone()), "bad_request", "--interval-ms must be a number"),
+                        std.Malformed { .. } => return emit_error("discogs", file.clone(), "bad_request", "--interval-ms must be a number"),
+                        std.Overflow { .. } => return emit_error("discogs", file.clone(), "bad_request", "--interval-ms must be a number"),
                     }
                     i += 2u64
+                } else if a.starts_with("--") {
+                    return emit_error("discogs", file.clone(), "bad_request", "unknown option")
                 } else {
-                    return emit_error("discogs", .Some(args[1].clone()), "bad_request", "unknown option")
+                    match file {
+                        .Some(_) => return emit_error("discogs", file.clone(), "bad_request", "unexpected argument"),
+                        .None => {
+                            file = .Some(a)
+                            i += 1u64
+                        },
+                    }
                 }
             }
-            return cmd_discogs(args[1].clone(), token, interval_ms, dry, force, no_backup)
+            let file: str = match file {
+                .Some(f) => f,
+                .None => return usage(),
+            }
+            return cmd_discogs(file, token, interval_ms, dry, force, no_backup)
         }
         emit_error(command, .None, "bad_request", "unknown command")
     }

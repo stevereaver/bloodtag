@@ -97,9 +97,31 @@ pub fn resolve_pictures(move inputs: Vec<PictureIn>) -> Vec<Picture> needs { std
     out
 }
 
+fn clear_has(clears: Option<Vec<str>>, name: str) -> bool {
+    match clears {
+        .Some(v) => v.contains(name),
+        .None => false,
+    }
+}
+
 /// Merges a Discogs-derived patch under an explicit patch: explicit fields win,
-/// and `clear` lists are concatenated.
-pub fn merge_patches(dg: Patch, user: Patch) -> Patch {
+/// `clear` lists are concatenated, and cleared fields suppress Discogs values.
+pub fn merge_patches(mut dg: Patch, user: Patch) -> Patch {
+    if clear_has(user.clear.clone(), "title") { dg.title = .None }
+    if clear_has(user.clear.clone(), "artist") { dg.artist = .None }
+    if clear_has(user.clear.clone(), "album") { dg.album = .None }
+    if clear_has(user.clear.clone(), "album_artist") { dg.album_artist = .None }
+    if clear_has(user.clear.clone(), "composer") { dg.composer = .None }
+    if clear_has(user.clear.clone(), "comment") { dg.comment = .None }
+    if clear_has(user.clear.clone(), "genre") { dg.genre = .None }
+    if clear_has(user.clear.clone(), "track_number") { dg.track_number = .None }
+    if clear_has(user.clear.clone(), "track_total") { dg.track_total = .None }
+    if clear_has(user.clear.clone(), "disc_number") { dg.disc_number = .None }
+    if clear_has(user.clear.clone(), "disc_total") { dg.disc_total = .None }
+    if clear_has(user.clear.clone(), "date") { dg.date = .None }
+    if clear_has(user.clear.clone(), "year") { dg.year = .None }
+    if clear_has(user.clear.clone(), "lyrics") { dg.lyrics = .None }
+    if clear_has(user.clear.clone(), "pictures") { dg.pictures = .None }
     let p: Patch = Patch {
         title: .None,
         artist: .None,

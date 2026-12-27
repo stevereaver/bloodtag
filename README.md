@@ -150,7 +150,7 @@ Failure:
 
 - **Token:** Discogs requires a personal access token. Provide it via `--token`, the `DISCOGS_TOKEN` environment variable, or `discogs.token` in a batch manifest.
 - **Search:** uses `album_artist`/`artist` plus `album` when present; otherwise `artist` plus `track` (title). Among `type=release` results it picks the earliest `year` (original pressing), falling back to the first hit.
-- **Release data:** `artist`/`album_artist` from release artists, `album` from the release title, `date`/`year` from `released`, `genre` from `styles` (or `genres`), `comment` from the first label catno, and `track_number`/`track_total`/`disc_number`/`disc_total` from the matched tracklist position (matched by normalized title; per-medium tracklists preferred, with a positions-based fallback).
+- **Release data:** `artist`/`album_artist` from release artists, `album` from the release title, `date`/`year` from `released` (falling back to the integer `year`), `genre` from `styles` (or `genres`), `comment` from the first label catno, and `track_number`/`track_total`/`disc_number`/`disc_total` from the matched tracklist position (matched by normalized title over the flat `tracklist`; disc assignment uses `disc-track` positions, vinyl side letters, numeric restarts, and `Disc N`/`CD N` headings, with disc totals derived from audio `formats`).
 - **Rate limit:** API calls are spaced at least `interval_ms` apart (default 1100 ms, under Discogs' 60 req/min). Each file costs up to two calls (search + release).
 - **Safety:** writes go through the same backup/verify pipeline as `set`; `--dry-run` shows the planned patch and match without writing.
 
