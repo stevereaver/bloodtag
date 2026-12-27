@@ -29,6 +29,9 @@ pub struct AidInfo {
 pub struct AidReport {
     pub hit: Option<AidInfo>,
     pub best_score: f64,
+    /// Non-fatal notes: a below-threshold or recording-less match, and any
+    /// best-effort MusicBrainz pin failure.
+    pub warnings: Vec<str>,
 }
 
 fn aid_error(move msg: str) fails { AppError } {
@@ -390,6 +393,29 @@ fn resolve_fpcalc(fpcalc: str) -> str needs { std.sys.Fs, std.sys.Env } fails { 
     fpcalc.clone()
 }
 
+/// Best-effort resolution of a MusicBrainz release MBID to a Discogs release
+/// id through the release's `url-rels` relations. A MusicBrainz failure
+/// (outage, rate limit, bad JSON) never fails the caller: it becomes a
+/// warning alongside a `.None` pin.
+pub fn aid_mb_pin(mbid: str, mut mgate: RateGate) -> (Option<u64>, Vec<str>) needs { http.Client, std.sys.Clock } {
+    let warnings: Vec<str> = []
+    let pin: Option<u64> = .None
+    let mb_path: str = MB_BASE.clone()
+    mb_path.push("/release/")
+    mb_path.push(mbid)
+    mb_path.push("?inc=url-rels&fmt=json")
+    let mb: Option<MbReleaseIn> = try {
+        .Some(aid_get_json<MbReleaseIn>(mut mgate, mb_path, MB_UA)?)
+    } catch {
+        AppError { .. } => .None,
+    }
+    match mb {
+        .Some(m) => pin = mb_discogs_id_in(m),
+        .None => warnings.push("acoustid: musicbrainz url-rels lookup failed; proceeding without a discogs pin"),
+    }
+    (pin, warnings)
+}
+
 /// Full AcoustID preflight: fpcalc fingerprint, AcoustID lookup, and an
 /// optional MusicBrainz -> Discogs release pin. `agate`/`mgate` are shared
 /// rate gates so batch runs stay under each service's limit.
@@ -423,18 +449,32 @@ pub fn aid_lookup(
         aid_error(msg)?
     }
     let (pick, best_score): (Option<AidPick>, f64) = aid_select(resp, min_score, duration_s)
+    let warnings: Vec<str> = []
     let chosen: AidPick = match pick {
         .Some(p) => p,
-        .None => return AidReport { hit: .None, best_score },
+        .None => {
+            if best_score >= min_score {
+                let msg: str = "acoustid: matched fingerprint (best score "
+                msg.push(std.text.show(best_score))
+                msg.push(") has no linked recordings")
+                warnings.push(msg)
+            } else {
+                let msg: str = "acoustid: no confident match (best score "
+                msg.push(std.text.show(best_score))
+                msg.push(" below minimum)")
+                warnings.push(msg)
+            }
+            return AidReport { hit: .None, best_score, warnings }
+        },
     }
     let discogs_id: Option<u64> = .None
     if chosen.mb_release_id.len > 0u64 {
-        let mb_path: str = MB_BASE.clone()
-        mb_path.push("/release/")
-        mb_path.push(chosen.mb_release_id)
-        mb_path.push("?inc=url-rels&fmt=json")
-        let mb: MbReleaseIn = aid_get_json<MbReleaseIn>(mut mgate, mb_path, MB_UA)?
-        discogs_id = mb_discogs_id_in(mb)
+        // Best effort: a MusicBrainz outage must not discard a confident match.
+        let (pin, pin_warnings): (Option<u64>, Vec<str>) = aid_mb_pin(chosen.mb_release_id, mut mgate)
+        discogs_id = pin
+        for i in 0..pin_warnings.len() {
+            warnings.push(pin_warnings[i].clone())
+        }
     }
     AidReport {
         hit: .Some(AidInfo {
@@ -447,5 +487,6 @@ pub fn aid_lookup(
             discogs_release_id: discogs_id,
         }),
         best_score,
+        warnings,
     }
 }

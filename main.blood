@@ -647,12 +647,10 @@ priv fn cmd_discogs(
         }
         match report.hit {
             .Some(h) => aid = .Some(h),
-            .None => {
-                let msg: str = "acoustid: no confident match (best score "
-                msg.push(std.text.show(report.best_score))
-                msg.push(" below minimum)")
-                extra_warnings.push(msg)
-            },
+            .None => (),
+        }
+        for i in 0..report.warnings.len() {
+            extra_warnings.push(report.warnings[i].clone())
         }
     }
     let gate: RateGate = rate_gate_new(interval_ms)
@@ -757,12 +755,10 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
                 }
                 match report.hit {
                     .Some(h) => aid = .Some(h),
-                    .None => {
-                        let msg: str = "acoustid: no confident match (best score "
-                        msg.push(std.text.show(report.best_score))
-                        msg.push(" below minimum)")
-                        item_notes.push(msg)
-                    },
+                    .None => (),
+                }
+                for i in 0..report.warnings.len() {
+                    item_notes.push(report.warnings[i].clone())
                 }
             }
             let lopts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id: m.operations[i].discogs_release_id, aid }

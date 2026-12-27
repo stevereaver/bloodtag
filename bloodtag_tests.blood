@@ -525,6 +525,26 @@ test "aid_select_json decodes releasegroups with object date" {
     }
 }
 
+test "aid_mb_pin survives a musicbrainz 503 with no pin" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/ws/2/release/mb1", 503, "")
+        let g: RateGate = rate_gate_new(0u64)
+        let (pin, warnings): (Option<u64>, Vec<str>) = aid_mb_pin("mb1", mut g)
+        assert pin == .None
+        assert warnings.len() == 1u64
+    }
+}
+
+test "aid_mb_pin extracts the discogs release id from url-rels" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/ws/2/release/mb2", 200, "{\"relations\":[{\"type\":\"discogs\",\"url\":{\"resource\":\"https://www.discogs.com/release/12345\"}},{\"type\":\"other\",\"url\":{\"resource\":\"https://example.com\"}}]}")
+        let g: RateGate = rate_gate_new(0u64)
+        let (pin, warnings): (Option<u64>, Vec<str>) = aid_mb_pin("mb2", mut g)
+        assert pin == .Some(12345u64)
+        assert warnings.len() == 0u64
+    }
+}
+
 test "mb_discogs_id extracts release id from url-rels" {
     let body: str = "{\"relations\":[{\"type\":\"discogs\",\"url\":{\"resource\":\"https://www.discogs.com/release/12345\"}},{\"type\":\"other\",\"url\":{\"resource\":\"https://example.com\"}}]}"
     assert mb_discogs_id(body) == .Some(12345u64)
