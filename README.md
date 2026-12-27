@@ -25,12 +25,14 @@ bloodtag get FILE
 bloodtag validate FILE
 bloodtag set FILE [--dry-run] [--force] [--no-backup]
 bloodtag batch MANIFEST
+bloodtag discogs FILE [--token T] [--interval-ms N] [--dry-run] [--force] [--no-backup]
 ```
 
 - `get` — parse the file and return canonical fields, raw metadata summary, unsupported frames/fields, warnings, format/version, and ID3v1 presence.
 - `validate` — same parse/validation as `get` without modifying anything; intended as an agent preflight check.
 - `set` — read a JSON patch object from stdin, apply it, write safely, re-parse and verify, and return the resulting metadata.
 - `batch` — read a manifest JSON file describing multiple `set` operations; all operations are validated before any write.
+- `discogs` — look the file up on the Discogs API, pick the earliest-year matching release, and fill *empty* canonical fields from it (see below).
 
 ## JSON contract
 
@@ -72,13 +74,17 @@ bloodtag batch MANIFEST
 {
   "operations": [
     { "file": "a.mp3", "patch": { "title": "A" } },
-    { "file": "b.flac", "patch": { "artist": "B" } }
+    { "file": "b.flac", "patch": { "artist": "B" }, "discogs": true }
   ],
   "dry_run": false,
   "force": false,
-  "no_backup": false
+  "no_backup": false,
+  "discogs": { "token": "...", "interval_ms": 1100 }
 }
 ```
+
+- `discogs: true` on an operation runs a Discogs lookup for that file during the validation phase; fields the lookup fills that are empty in the file's tags are applied *before* the explicit `patch`, so the patch always wins on conflicts.
+- `discogs.token` is optional when `DISCOGS_TOKEN` is set in the environment. `discogs.interval_ms` overrides the default 1100 ms minimum spacing between API calls.
 
 ### Responses
 
@@ -104,6 +110,23 @@ Success:
 
 `batch` returns `{ "ok": true, "command": "batch", "results": [ <per-file responses> ], "dry_run": ... }`.
 
+`discogs` (and batch items with `"discogs": true`) add a `discogs` object to the response describing the match:
+
+```json
+"discogs": {
+  "release_id": 12345,
+  "title": "Wish You Were Here",
+  "artists": "Pink Floyd",
+  "released": "1975-09-12",
+  "uri": "https://www.discogs.com/release/12345",
+  "track": "Welcome to the Machine",
+  "track_position": "A2",
+  "filled": ["album", "artist", "track_number"]
+}
+```
+
+`filled` lists the canonical fields the lookup actually set (i.e. ones that were empty).
+
 Failure:
 
 ```json
@@ -120,6 +143,16 @@ Failure:
 | 2 | Invalid JSON or request (`invalid_json`, `bad_request`) |
 | 3 | Unsupported or unsafe operation (`unsupported`, `unsafe`) |
 | 4 | Post-write verification failed (`verify_failed`) |
+
+## Discogs backfill
+
+`bloodtag discogs FILE` searches the [Discogs API](https://www.discogs.com/developers) for the file's release and fills metadata fields that are currently empty. It never overwrites existing values.
+
+- **Token:** Discogs requires a personal access token. Provide it via `--token`, the `DISCOGS_TOKEN` environment variable, or `discogs.token` in a batch manifest.
+- **Search:** uses `album_artist`/`artist` plus `album` when present; otherwise `artist` plus `track` (title). Among `type=release` results it picks the earliest `year` (original pressing), falling back to the first hit.
+- **Release data:** `artist`/`album_artist` from release artists, `album` from the release title, `date`/`year` from `released`, `genre` from `styles` (or `genres`), `comment` from the first label catno, and `track_number`/`track_total`/`disc_number`/`disc_total` from the matched tracklist position (matched by normalized title; per-medium tracklists preferred, with a positions-based fallback).
+- **Rate limit:** API calls are spaced at least `interval_ms` apart (default 1100 ms, under Discogs' 60 req/min). Each file costs up to two calls (search + release).
+- **Safety:** writes go through the same backup/verify pipeline as `set`; `--dry-run` shows the planned patch and match without writing.
 
 ## Safety semantics
 
@@ -141,6 +174,7 @@ Failure:
 ## Layout
 
 - `main.blood` — CLI dispatch, JSON envelopes, safe-write pipeline, batch orchestration
+- `discogs.blood` — Discogs API client, rate gate, release matching, empty-field patch building
 - `model.blood` — canonical fields, patch/manifest/response types, error codes
 - `bin.blood` — endian/synchsafe/UTF-8/Latin-1 primitives
 - `mp3.blood` — ID3v2 parse/write, ID3v1 sync

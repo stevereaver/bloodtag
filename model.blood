@@ -92,6 +92,18 @@ pub struct Patch {
 pub struct BatchItem {
     pub file: str,
     pub patch: Patch,
+    /// When true, empty fields are first filled from a Discogs lookup.
+    pub discogs: Option<bool> = .None,
+}
+
+/// Discogs settings for a batch manifest.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct DiscogsOpts {
+    /// Discogs personal access token (falls back to DISCOGS_TOKEN env var).
+    pub token: Option<str> = .None,
+    /// Minimum milliseconds between Discogs API calls (default 1100).
+    pub interval_ms: Option<u64> = .None,
 }
 
 /// A batch manifest: `{ "operations": [ { "file": "...", "patch": { ... } } ] }`.
@@ -102,6 +114,7 @@ pub struct BatchManifest {
     pub dry_run: Option<bool> = .None,
     pub force: Option<bool> = .None,
     pub no_backup: Option<bool> = .None,
+    pub discogs: Option<DiscogsOpts> = .None,
 }
 
 /// Scalar canonical fields for JSON responses (pictures are reported separately).
@@ -142,6 +155,19 @@ pub struct RawItem {
     pub size: u64,
 }
 
+/// The Discogs release a `discogs` lookup matched, for JSON responses.
+@derive(std.Json)
+pub struct DiscogsMatch {
+    pub release_id: u64,
+    pub title: str,
+    pub artists: str,
+    pub released: str,
+    pub uri: str,
+    pub track: Option<str> = .None,
+    pub track_position: Option<str> = .None,
+    pub filled: Vec<str> = [],
+}
+
 /// Successful command response envelope.
 @derive(std.Json)
 pub struct TagOk {
@@ -158,6 +184,7 @@ pub struct TagOk {
     pub warnings: Vec<str>,
     pub backup: Option<str> = .None,
     pub dry_run: bool = false,
+    pub discogs: Option<DiscogsMatch> = .None,
 }
 
 /// Batch response: one TagOk per operation.

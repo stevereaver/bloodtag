@@ -5,7 +5,7 @@
   "required": ["ok", "command"],
   "properties": {
     "ok": { "type": "boolean" },
-    "command": { "type": "string", "enum": ["get", "set", "validate", "batch"] },
+    "command": { "type": "string", "enum": ["get", "set", "validate", "batch", "discogs"] },
     "file": { "type": ["string", "null"] },
     "format": { "type": ["string", "null"], "enum": ["mp3", "flac", null] },
     "version": { "type": ["string", "null"] },
@@ -58,6 +58,19 @@
     "warnings": { "type": "array", "items": { "type": "string" } },
     "backup": { "type": ["string", "null"] },
     "dry_run": { "type": "boolean" },
+    "discogs": {
+      "type": ["object", "null"],
+      "properties": {
+        "release_id": { "type": "integer" },
+        "title": { "type": "string" },
+        "artists": { "type": "string" },
+        "released": { "type": "string" },
+        "uri": { "type": "string" },
+        "track": { "type": ["string", "null"] },
+        "track_position": { "type": ["string", "null"] },
+        "filled": { "type": "array", "items": { "type": "string" } }
+      }
+    },
     "results": { "type": "array" },
     "error": {
       "type": "object",

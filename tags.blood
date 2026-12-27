@@ -97,6 +97,65 @@ pub fn resolve_pictures(move inputs: Vec<PictureIn>) -> Vec<Picture> needs { std
     out
 }
 
+/// Merges a Discogs-derived patch under an explicit patch: explicit fields win,
+/// and `clear` lists are concatenated.
+pub fn merge_patches(dg: Patch, user: Patch) -> Patch {
+    let p: Patch = Patch {
+        title: .None,
+        artist: .None,
+        album: .None,
+        album_artist: .None,
+        composer: .None,
+        comment: .None,
+        genre: .None,
+        track_number: .None,
+        track_total: .None,
+        disc_number: .None,
+        disc_total: .None,
+        date: .None,
+        year: .None,
+        lyrics: .None,
+        pictures: .None,
+        clear: .None,
+    }
+    p.title = if user.title.is_some() { user.title.clone() } else { dg.title.clone() }
+    p.artist = if user.artist.is_some() { user.artist.clone() } else { dg.artist.clone() }
+    p.album = if user.album.is_some() { user.album.clone() } else { dg.album.clone() }
+    p.album_artist = if user.album_artist.is_some() { user.album_artist.clone() } else { dg.album_artist.clone() }
+    p.composer = if user.composer.is_some() { user.composer.clone() } else { dg.composer.clone() }
+    p.comment = if user.comment.is_some() { user.comment.clone() } else { dg.comment.clone() }
+    p.genre = if user.genre.is_some() { user.genre.clone() } else { dg.genre.clone() }
+    p.track_number = if user.track_number.is_some() { user.track_number } else { dg.track_number }
+    p.track_total = if user.track_total.is_some() { user.track_total } else { dg.track_total }
+    p.disc_number = if user.disc_number.is_some() { user.disc_number } else { dg.disc_number }
+    p.disc_total = if user.disc_total.is_some() { user.disc_total } else { dg.disc_total }
+    p.date = if user.date.is_some() { user.date.clone() } else { dg.date.clone() }
+    p.year = if user.year.is_some() { user.year.clone() } else { dg.year.clone() }
+    p.lyrics = if user.lyrics.is_some() { user.lyrics.clone() } else { dg.lyrics.clone() }
+    p.pictures = if user.pictures.is_some() { user.pictures.clone() } else { dg.pictures.clone() }
+    let clears: Vec<str> = []
+    match dg.clear.clone() {
+        .Some(v) => {
+            for s in v {
+                clears.push(s.clone())
+            }
+        },
+        .None => (),
+    }
+    match user.clear.clone() {
+        .Some(v) => {
+            for s in v {
+                clears.push(s.clone())
+            }
+        },
+        .None => (),
+    }
+    if clears.len() > 0u64 {
+        p.clear = .Some(clears)
+    }
+    p
+}
+
 /// Applies a complete patch, including resolved pictures when supplied.
 pub fn apply_patch(move c: Canonical, move p: Patch, move pictures: Option<Vec<Picture>>) -> Canonical fails { AppError } {
     let next: Canonical = apply_scalar_patch(move c, move p)?

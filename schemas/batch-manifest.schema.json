@@ -14,12 +14,21 @@
         "required": ["file", "patch"],
         "properties": {
           "file": { "type": "string", "minLength": 1 },
-          "patch": { "$ref": "patch.schema.json" }
+          "patch": { "$ref": "patch.schema.json" },
+          "discogs": { "type": "boolean" }
         }
       }
     },
     "dry_run": { "type": "boolean" },
     "force": { "type": "boolean" },
-    "no_backup": { "type": "boolean" }
+    "no_backup": { "type": "boolean" },
+    "discogs": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "token": { "type": "string" },
+        "interval_ms": { "type": "integer", "minimum": 0 }
+      }
+    }
   }
 }

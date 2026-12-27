@@ -145,3 +145,203 @@ test "latin1 and utf16 decode" {
     let u: str = utf16_str(b"\xff\xfeH\x00i\x00", false)?
     assert u == "Hi"
 }
+
+fn dg_track(position: str, title: str) -> DgTrack {
+    DgTrack { position: position.clone(), title: title.clone(), kind: "track" }
+}
+
+fn dg_vec1() -> Vec<DgArtist> {
+    let v: Vec<DgArtist> = []
+    v.push(DgArtist { name: "Pink Floyd" })
+    v
+}
+
+fn dg_tracks1() -> Vec<DgTrack> {
+    let v: Vec<DgTrack> = []
+    v.push(dg_track("A1", "Shine On You Crazy Diamond"))
+    v.push(dg_track("A2", "Welcome to the Machine"))
+    v
+}
+
+fn dg_positions_a() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("A1")
+    v.push("A2")
+    v
+}
+
+fn dg_positions_12() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("1")
+    v.push("2")
+    v
+}
+
+fn dg_media1() -> Vec<DgMedium> {
+    let v: Vec<DgMedium> = []
+    v.push(DgMedium { positions: dg_positions_a(), tracklist: .None })
+    v
+}
+
+fn dg_labels1() -> Vec<DgLabel> {
+    let v: Vec<DgLabel> = []
+    v.push(DgLabel { catno: "EMA 767" })
+    v
+}
+
+fn dg_strvec1() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("Rock")
+    v
+}
+
+fn dg_strvec2() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("Progressive Rock")
+    v
+}
+
+fn dg_release_fixture() -> DgRelease {
+    DgRelease {
+        id: 7u64,
+        title: "Wish You Were Here",
+        artists: dg_vec1(),
+        released: "1975-09-12",
+        genres: dg_strvec1(),
+        styles: dg_strvec2(),
+        tracklist: dg_tracks1(),
+        media: dg_media1(),
+        labels: dg_labels1(),
+        uri: "https://www.discogs.com/release/7",
+    }
+}
+
+test "norm_track lowercases and collapses spaces" {
+    assert norm_track("  Hello   WORLD ") == "hello world"
+    assert norm_track("Song") == "song"
+}
+
+test "match_release_track finds track via media positions fallback" {
+    let rel: DgRelease = dg_release_fixture()
+    let hit: Option<DgTrackHit> = match_release_track(rel, "Welcome to the Machine")
+    assert hit.is_some()
+    let h: DgTrackHit = hit.unwrap_or(DgTrackHit { number: 0u64, total: 0u64, disc: 0u64, disc_total: 0u64, title: "", position: "" })
+    assert h.number == 2u64
+    assert h.total == 2u64
+    assert h.disc == 1u64
+    assert h.disc_total == 1u64
+}
+
+test "match_release_track prefers per-medium tracklists" {
+    let rel: DgRelease = dg_release_fixture()
+    let media: Vec<DgMedium> = []
+    let tl1: Vec<DgTrack> = []
+    tl1.push(dg_track("1", "One"))
+    tl1.push(dg_track("2", "Two"))
+    let tl2: Vec<DgTrack> = []
+    tl2.push(dg_track("1", "Three"))
+    tl2.push(dg_track("2", "Four"))
+    media.push(DgMedium { positions: dg_positions_12(), tracklist: .Some(tl1) })
+    media.push(DgMedium { positions: dg_positions_12(), tracklist: .Some(tl2) })
+    rel.media = media
+    let flat: Vec<DgTrack> = []
+    flat.push(dg_track("1", "One"))
+    flat.push(dg_track("2", "Two"))
+    flat.push(dg_track("1", "Three"))
+    flat.push(dg_track("2", "Four"))
+    rel.tracklist = flat
+    let hit: Option<DgTrackHit> = match_release_track(rel, "four")
+    assert hit.is_some()
+    let h: DgTrackHit = hit.unwrap_or(DgTrackHit { number: 0u64, total: 0u64, disc: 0u64, disc_total: 0u64, title: "", position: "" })
+    assert h.number == 2u64
+    assert h.disc == 2u64
+    assert h.disc_total == 2u64
+}
+
+test "dg_build_patch fills only empty fields" {
+    let c: Canonical = std.Default.default()
+    let rel: DgRelease = dg_release_fixture()
+    let hit: Option<DgTrackHit> = .Some(DgTrackHit {
+        number: 2u64,
+        total: 2u64,
+        disc: 1u64,
+        disc_total: 1u64,
+        title: "Welcome to the Machine".clone(),
+        position: "A2".clone(),
+    })
+    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, hit)
+    assert p.artist == .Some("Pink Floyd")
+    assert p.album == .Some("Wish You Were Here")
+    assert p.album_artist == .Some("Pink Floyd")
+    assert p.date == .Some("1975-09-12")
+    assert p.genre == .Some("Progressive Rock")
+    assert p.comment == .Some("EMA 767")
+    assert p.track_number == .Some(2u64)
+    assert p.track_total == .Some(2u64)
+    assert filled.contains("album")
+    assert filled.contains("track_number")
+}
+
+test "dg_build_patch does not overwrite existing fields" {
+    let c: Canonical = std.Default.default()
+    c.artist = .Some("Someone Else")
+    c.album = .Some("Existing Album")
+    let rel: DgRelease = dg_release_fixture()
+    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, .None)
+    assert p.artist == .None
+    assert p.album == .None
+    assert p.album_artist == .Some("Pink Floyd")
+    assert !filled.contains("artist")
+}
+
+fn dg_clear1() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("comment")
+    v
+}
+
+fn dg_clear2() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("genre")
+    v
+}
+
+test "merge_patches prefers explicit patch fields" {
+    let dg: Patch = Patch {
+        title: .None, artist: .Some("DG Artist"), album: .Some("DG Album"), album_artist: .None,
+        composer: .None, comment: .None, genre: .None, track_number: .Some(3u64), track_total: .None,
+        disc_number: .None, disc_total: .None, date: .None, year: .None, lyrics: .None,
+        pictures: .None, clear: .Some(dg_clear1()),
+    }
+    let user: Patch = Patch {
+        title: .Some("User Title"), artist: .None, album: .None, album_artist: .None,
+        composer: .None, comment: .None, genre: .None, track_number: .None, track_total: .None,
+        disc_number: .None, disc_total: .None, date: .None, year: .None, lyrics: .None,
+        pictures: .None, clear: .Some(dg_clear2()),
+    }
+    let m: Patch = merge_patches(dg, user)
+    assert m.title == .Some("User Title")
+    assert m.artist == .Some("DG Artist")
+    assert m.album == .Some("DG Album")
+    assert m.track_number == .Some(3u64)
+    assert m.clear.is_some()
+    let clears: Vec<str> = match m.clear { .Some(v) => v, .None => [] }
+    assert clears.len() == 2u64
+    assert clears.contains("comment")
+    assert clears.contains("genre")
+}
+
+test "dg_lookup picks earliest release and fills patch" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/database/search", 200, "{\"results\":[{\"id\":42,\"type\":\"release\",\"title\":\"Later\",\"year\":\"1999\"},{\"id\":7,\"type\":\"release\",\"title\":\"Earlier\",\"year\":\"1975\"}]}")
+        http.ClientStubCtrl.on_get("/releases/7", 200, "{\"id\":7,\"title\":\"Wish You Were Here\",\"artists\":[{\"name\":\"Pink Floyd\"}],\"released\":\"1975-09-12\",\"genres\":[\"Rock\"],\"styles\":[\"Progressive Rock\"],\"tracklist\":[{\"position\":\"A1\",\"title\":\"Shine On You Crazy Diamond\",\"type\":\"track\"},{\"position\":\"A2\",\"title\":\"Welcome to the Machine\",\"type\":\"track\"}],\"media\":[{\"positions\":[\"A1\",\"A2\"]}],\"labels\":[{\"catno\":\"EMA 767\"}],\"uri\":\"https://www.discogs.com/release/7\"}")
+        let c: Canonical = std.Default.default()
+        c.title = .Some("Welcome to the Machine")
+        let gate: RateGate = rate_gate_new(0u64)
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c)?
+        assert lookup.release.id == 7u64
+        assert lookup.release.title == "Wish You Were Here"
+        assert lookup.patch.album == .Some("Wish You Were Here")
+        assert lookup.patch.artist == .Some("Pink Floyd")
+    }
+}

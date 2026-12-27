@@ -363,7 +363,7 @@ fn unique_backup(path: str) -> str needs { std.sys.Fs } {
     base
 }
 
-fn prep_response(command: str, file: str, move prep: Prep, move backup: Option<str>, dry_run: bool) -> TagOk {
+fn prep_response(command: str, file: str, move prep: Prep, move backup: Option<str>, dry_run: bool, move dg: Option<DiscogsMatch>) -> TagOk {
     TagOk {
         ok: true,
         command: command.clone(),
@@ -378,6 +378,7 @@ fn prep_response(command: str, file: str, move prep: Prep, move backup: Option<s
         warnings: prep.warnings,
         backup,
         dry_run,
+        discogs: dg,
     }
 }
 
@@ -390,15 +391,15 @@ priv fn cmd_set(file: str, dry_run: bool, force: bool, no_backup: bool) -> u8 ne
     }
     let command: str = "set"
     if dry_run {
-        let resp: TagOk = prep_response(command, file, prep, .None, true)
+        let resp: TagOk = prep_response(command, file, prep, .None, true, .None)
         try { emit_json(resp)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
     } else {
         let backup: bool = !force && !no_backup
-        write_candidate(file, prep, command, backup)
+        write_candidate(file, prep, command, backup, .None)
     }
 }
 
-fn write_candidate(path: str, move prep: Prep, command: str, backup: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+fn write_candidate(path: str, move prep: Prep, command: str, backup: bool, move dg: Option<DiscogsMatch>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let file: str = path.clone()
     let bak: Option<str> = if backup { .Some(unique_backup(path)) } else { .None }
     match bak.clone() {
@@ -427,7 +428,7 @@ fn write_candidate(path: str, move prep: Prep, command: str, backup: bool) -> u8
     if !vok {
         return emit_error(command, .Some(file.clone()), "verify_failed", "post-write verification failed")
     }
-    let resp: TagOk = prep_response(command, file, prep, bak, false)
+    let resp: TagOk = prep_response(command, file, prep, bak, false, dg)
     try { emit_json(resp)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
 }
 
@@ -451,7 +452,91 @@ fn decode_manifest(path: str) -> BatchManifest needs { std.sys.Fs } fails { AppE
     }
 }
 
-fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+/// Reads and parses a file, returning only its canonical metadata.
+fn read_canonical(path: str) -> Canonical needs { std.sys.Fs } fails { AppError } {
+    let data: Vec<u8> = fs_read(path)?
+    let format: str = detect_format(path, data.view_of())?
+    if format == "flac" {
+        let doc: FlacDoc = p_flac(move data)?
+        canonical_from_flac(doc)
+    } else {
+        let doc: Mp3Doc = p_mp3(move data)?
+        c_mp3(doc)?
+    }
+}
+
+/// Discogs token precedence: explicit flag, then manifest opts, then env var.
+fn resolve_discogs_token(flag: Option<str>, opts: Option<DiscogsOpts>) -> str needs { std.sys.Env } fails { AppError } {
+    match flag {
+        .Some(t) => return t.clone(),
+        .None => (),
+    }
+    match opts {
+        .Some(o) => {
+            match o.token {
+                .Some(t) => return t.clone(),
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("DISCOGS_TOKEN") {
+        .Some(t) => t,
+        .None => fail AppError { code: "bad_request", message: "Discogs token required: pass --token, set discogs.token in the manifest, or set DISCOGS_TOKEN" },
+    }
+}
+
+fn discogs_match_out(l: DgLookup) -> DiscogsMatch {
+    let track: Option<str> = .None
+    let pos: Option<str> = .None
+    match l.hit {
+        .Some(h) => {
+            track = .Some(h.title.clone())
+            pos = .Some(h.position.clone())
+        },
+        .None => (),
+    }
+    DiscogsMatch {
+        release_id: l.release.id,
+        title: l.release.title.clone(),
+        artists: artist_names(l.release),
+        released: l.release.released.clone(),
+        uri: l.release.uri.clone(),
+        track,
+        track_position: pos,
+        filled: l.filled.clone(),
+    }
+}
+
+priv fn cmd_discogs(file: str, token_flag: Option<str>, interval_ms: u64, dry_run: bool, force: bool, no_backup: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, http.Client, std.sys.Clock } {
+    let token: str = try { resolve_discogs_token(token_flag, .None)? } catch {
+        e => return emit_error("discogs", .Some(file.clone()), e.code.clone(), e.message.clone()),
+    }
+    let canon: Canonical = try { read_canonical(file.clone())? } catch {
+        e => return emit_error("discogs", .Some(file.clone()), e.code.clone(), e.message.clone()),
+    }
+    let gate: RateGate = rate_gate_new(interval_ms)
+    let lookup: DgLookup = try { dg_lookup(mut gate, token, canon)? } catch {
+        e => return emit_error("discogs", .Some(file.clone()), e.code.clone(), e.message.clone()),
+    }
+    let m: DiscogsMatch = discogs_match_out(lookup)
+    let command: str = "discogs"
+    if dry_run {
+        let prep: Prep = try { prepare_set(file.clone(), lookup.patch)? } catch {
+            e => return emit_error(command, .Some(file.clone()), e.code.clone(), e.message.clone()),
+        }
+        let resp: TagOk = prep_response(command, file, prep, .None, true, .Some(m))
+        try { emit_json(resp)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+    } else {
+        let prep: Prep = try { prepare_set(file.clone(), lookup.patch)? } catch {
+            e => return emit_error(command, .Some(file.clone()), e.code.clone(), e.message.clone()),
+        }
+        let backup: bool = !force && !no_backup
+        write_candidate(file, prep, command, backup, .Some(m))
+    }
+}
+
+fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, http.Client, std.sys.Clock } {
     let m: BatchManifest = try { decode_manifest(path)? } catch {
         e => return emit_error("batch", .Some(path.clone()), e.code.clone(), e.message.clone()),
     }
@@ -461,16 +546,58 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if m.operations.len() == 0u64 {
         return emit_error("batch", .Some(path.clone()), "bad_request", "manifest has no operations")
     }
+    let want_discogs: bool = false
+    for i in 0..m.operations.len() {
+        if m.operations[i].discogs == .Some(true) { want_discogs = true }
+    }
+    let dg_token: Option<str> = .None
+    let dg_interval: u64 = DG_DEFAULT_INTERVAL_MS
+    if want_discogs {
+        let opts: Option<DiscogsOpts> = m.discogs.clone()
+        let t: str = try { resolve_discogs_token(.None, opts)? } catch {
+            e => return emit_error("batch", .Some(path.clone()), e.code.clone(), e.message.clone()),
+        }
+        dg_token = .Some(t)
+        match m.discogs {
+            .Some(o) => {
+                match o.interval_ms {
+                    .Some(ms) => dg_interval = ms,
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    let gate: RateGate = rate_gate_new(dg_interval)
     let preps: Vec<Prep> = []
     let files: Vec<str> = []
+    let matches: Vec<Option<DiscogsMatch>> = []
     for i in 0..m.operations.len() {
         let item_file: str = m.operations[i].file.clone()
         let patch: Patch = m.operations[i].patch.clone()
-        let prep: Prep = try { prepare_set(item_file.clone(), patch)? } catch {
+        let dg_match: Option<DiscogsMatch> = .None
+        let final_patch: Patch = if m.operations[i].discogs == .Some(true) {
+            let token: str = match dg_token {
+                .Some(t) => t.clone(),
+                .None => "",
+            }
+            let canon: Canonical = try { read_canonical(item_file.clone())? } catch {
+                e => return emit_error("batch", .Some(item_file.clone()), e.code.clone(), e.message.clone()),
+            }
+            let lookup: DgLookup = try { dg_lookup(mut gate, token, canon)? } catch {
+                e => return emit_error("batch", .Some(item_file.clone()), e.code.clone(), e.message.clone()),
+            }
+            dg_match = .Some(discogs_match_out(lookup))
+            merge_patches(lookup.patch, patch)
+        } else {
+            patch
+        }
+        let prep: Prep = try { prepare_set(item_file.clone(), final_patch)? } catch {
             e => return emit_error("batch", .Some(item_file.clone()), e.code.clone(), e.message.clone()),
         }
         preps.push(prep)
         files.push(item_file)
+        matches.push(dg_match)
     }
     let backups: Vec<Option<str>> = []
     if !dry && !force && !no_backup {
@@ -511,22 +638,24 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     let results: Vec<TagOk> = []
     for i in 0..preps.len() {
-        results.push(prep_response("set", files[i].clone(), preps[i].clone(), backups[i].clone(), dry))
+        results.push(prep_response("set", files[i].clone(), preps[i].clone(), backups[i].clone(), dry, matches[i].clone()))
     }
     let out: BatchOk = BatchOk { ok: true, command: "batch".clone(), results, dry_run: dry }
     try { emit_json(out)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
 }
 
 fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: bloodtag <get|set|validate|batch> [options] <file>")
+    std.sys.Stdio.eprintln("usage: bloodtag <get|set|validate|batch|discogs> [options] <file>")
     std.sys.Stdio.eprintln("  get FILE | validate FILE                        inspect tags (JSON on stdout)")
     std.sys.Stdio.eprintln("  set FILE [--dry-run] [--force] [--no-backup]   patch from JSON on stdin")
     std.sys.Stdio.eprintln("  batch MANIFEST                                 apply manifest operations")
+    std.sys.Stdio.eprintln("  discogs FILE [--token T] [--interval-ms N] [--dry-run] [--force] [--no-backup]")
+    std.sys.Stdio.eprintln("      look up the release on Discogs and fill empty fields (token: --token, discogs.token, or DISCOGS_TOKEN)")
     2u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
+    provide { http.Client.Host } {
         std.sys.Process.ignore_sigpipe()
         let args: Vec<str> = std.os.args()
         if args.len() < 1u64 {
@@ -555,6 +684,47 @@ pub fn main() -> u8 {
         if command == "batch" {
             if args.len() < 2u64 { return usage() }
             return cmd_batch(args[1].clone())
+        }
+        if command == "discogs" {
+            if args.len() < 2u64 { return usage() }
+            let token: Option<str> = .None
+            let interval_ms: u64 = DG_DEFAULT_INTERVAL_MS
+            let dry: bool = false
+            let force: bool = false
+            let no_backup: bool = false
+            let i: u64 = 2u64
+            while i < args.len() {
+                if args[i] == "--dry-run" {
+                    dry = true
+                    i += 1u64
+                } else if args[i] == "--force" {
+                    force = true
+                    i += 1u64
+                } else if args[i] == "--no-backup" {
+                    no_backup = true
+                    i += 1u64
+                } else if args[i] == "--token" {
+                    if i + 1u64 >= args.len() {
+                        return emit_error("discogs", .Some(args[1].clone()), "bad_request", "--token requires a value")
+                    }
+                    token = .Some(args[i + 1u64].clone())
+                    i += 2u64
+                } else if args[i] == "--interval-ms" {
+                    if i + 1u64 >= args.len() {
+                        return emit_error("discogs", .Some(args[1].clone()), "bad_request", "--interval-ms requires a value")
+                    }
+                    interval_ms = try {
+                        std.num.parse_u64(args[i + 1u64])?
+                    } catch {
+                        std.Malformed { .. } => return emit_error("discogs", .Some(args[1].clone()), "bad_request", "--interval-ms must be a number"),
+                        std.Overflow { .. } => return emit_error("discogs", .Some(args[1].clone()), "bad_request", "--interval-ms must be a number"),
+                    }
+                    i += 2u64
+                } else {
+                    return emit_error("discogs", .Some(args[1].clone()), "bad_request", "unknown option")
+                }
+            }
+            return cmd_discogs(args[1].clone(), token, interval_ms, dry, force, no_backup)
         }
         emit_error(command, .None, "bad_request", "unknown command")
     }

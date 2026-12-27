@@ -1,0 +1,511 @@
+namespace bloodtag
+
+const DG_BASE: str = "https://api.discogs.com"
+const DG_DEFAULT_INTERVAL_MS: u64 = 1100u64
+const DG_SEARCH_PER_PAGE: u64 = 25u64
+
+/// Minimum spacing between Discogs API calls. Discogs allows 60 requests/minute;
+/// 1100 ms between calls stays safely under that for search + release lookups.
+@derive(Copy)
+pub struct RateGate {
+    pub last_ms: u64,
+    pub interval_ms: u64,
+}
+
+pub fn rate_gate_new(interval_ms: u64) -> RateGate {
+    RateGate { last_ms: 0u64, interval_ms }
+}
+
+fn rate_wait(mut g: RateGate) needs { std.sys.Clock } {
+    let now_ms: u64 = std.sys.Clock.now() / 1000000u64
+    if g.last_ms != 0u64 && now_ms > g.last_ms {
+        let elapsed: u64 = now_ms - g.last_ms
+        if elapsed < g.interval_ms {
+            let wait_ms: u64 = g.interval_ms - elapsed
+            std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+        }
+    }
+    g.last_ms = std.sys.Clock.now() / 1000000u64
+}
+
+/// One artist credit on a Discogs search hit or release.
+@derive(std.Json)
+pub struct DgArtist {
+    pub name: str,
+}
+
+/// One row of `/database/search` results.
+@derive(std.Json)
+pub struct DgSearchHit {
+    pub id: u64,
+    @std.Json(rename: "type") pub kind: str = "",
+    pub title: str = "",
+    pub year: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct DgSearchPage {
+    results: Vec<DgSearchHit> = [],
+}
+
+/// A tracklist entry on a release or medium.
+@derive(std.Json)
+pub struct DgTrack {
+    pub position: str = "",
+    pub title: str = "",
+    @std.Json(rename: "type") pub kind: str = "",
+}
+
+/// One medium (disc or side) of a release.
+@derive(std.Json)
+pub struct DgMedium {
+    pub positions: Vec<str> = [],
+    pub tracklist: Option<Vec<DgTrack>> = .None,
+}
+
+/// A label entry on a release.
+@derive(std.Json)
+pub struct DgLabel {
+    pub catno: str = "",
+}
+
+/// The `/releases/{id}` fields bloodtag uses.
+@derive(std.Json)
+pub struct DgRelease {
+    pub id: u64,
+    pub title: str = "",
+    pub artists: Vec<DgArtist> = [],
+    pub released: str = "",
+    pub genres: Vec<str> = [],
+    pub styles: Vec<str> = [],
+    pub tracklist: Vec<DgTrack> = [],
+    pub media: Vec<DgMedium> = [],
+    pub labels: Vec<DgLabel> = [],
+    pub uri: str = "",
+}
+
+/// Where the file's track landed on the matched release.
+pub struct DgTrackHit {
+    pub number: u64,
+    pub total: u64,
+    pub disc: u64,
+    pub disc_total: u64,
+    pub title: str,
+    pub position: str,
+}
+
+/// Result of a Discogs lookup: the release, the matched track, and the patch
+/// of fields that were empty in the file's existing metadata.
+pub struct DgLookup {
+    pub release: DgRelease,
+    pub hit: Option<DgTrackHit>,
+    pub patch: Patch,
+    pub filled: Vec<str>,
+}
+
+fn dg_error(move msg: str) fails { AppError } {
+    fail AppError { code: "discogs_error", message: msg }
+}
+
+fn dg_get(mut gate: RateGate, token: str, path: str) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { AppError } {
+    rate_wait(mut gate)
+    let url: str = DG_BASE.clone()
+    url.push(path)
+    let auth: str = "Discogs token="
+    auth.push(token)
+    let req0: http.ClientRequest = http.ClientRequest.get(url)
+    let req1: http.ClientRequest = try { req0.with_header("Authorization", auth)? } catch {
+        _ => fail AppError { code: "bad_request", message: "Discogs token contains invalid header characters" },
+    }
+    let req: http.ClientRequest = try { req1.with_header("User-Agent", "bloodtag/0.1.0")? } catch {
+        _ => fail AppError { code: "bad_request", message: "invalid header" },
+    }
+    try {
+        http.Client.execute(req)?
+    } catch {
+        _ => fail AppError { code: "discogs_error", message: "Discogs request failed (network or TLS error)" },
+    }
+}
+
+fn dg_get_json<T: std.Json>(mut gate: RateGate, token: str, path: str) -> T needs { http.Client, std.sys.Clock } fails { AppError } {
+    let resp: http.ClientResponse = dg_get(mut gate, token, path)?
+    if !resp.is_ok() {
+        let msg: str = "Discogs returned HTTP "
+        std.text.push_u64(mut msg, resp.status.to_u64())
+        fail AppError { code: "discogs_error", message: msg }
+    }
+    try {
+        resp.json<T>()?
+    } catch {
+        _ => fail AppError { code: "discogs_error", message: "Discogs returned invalid JSON" },
+    }
+}
+
+fn hit_year(h: DgSearchHit) -> u64 {
+    match h.year {
+        .Some(s) => {
+            try {
+                std.num.parse_u64(s)?
+            } catch {
+                std.Malformed { .. } => std.u64.MAX,
+                std.Overflow { .. } => std.u64.MAX,
+            }
+        },
+        .None => std.u64.MAX,
+    }
+}
+
+fn is_release_hit(h: DgSearchHit) -> bool {
+    h.kind == "" || h.kind == "release"
+}
+
+/// What we know about the file, used to build the Discogs search query.
+pub struct DgQuery {
+    pub artist: str,
+    pub album: str,
+    pub title: str,
+}
+
+/// Searches Discogs for the best (earliest-year) release matching the query.
+/// Returns the release id.
+fn dg_find_release(mut gate: RateGate, token: str, q: DgQuery) -> u64 needs { http.Client, std.sys.Clock } fails { AppError } {
+    let path: str = "/database/search?type=release"
+    std.url.push_query(mut path, "per_page", "25")
+    if q.artist.len > 0u64 {
+        std.url.push_query(mut path, "artist", q.artist)
+    }
+    if q.album.len > 0u64 {
+        std.url.push_query(mut path, "release_title", q.album)
+    } else if q.title.len > 0u64 {
+        std.url.push_query(mut path, "track", q.title)
+    }
+    let page: DgSearchPage = dg_get_json<DgSearchPage>(mut gate, token, path)?
+    let best_id: u64 = 0u64
+    let best_year: u64 = std.u64.MAX
+    let first_id: u64 = 0u64
+    for i in 0..page.results.len() {
+        let h: DgSearchHit = page.results[i].clone()
+        if !is_release_hit(h) { continue }
+        if first_id == 0u64 { first_id = h.id }
+        let y: u64 = hit_year(h)
+        if y < best_year {
+            best_year = y
+            best_id = h.id
+        }
+    }
+    if best_id != 0u64 { return best_id }
+    if first_id != 0u64 { return first_id }
+    fail AppError { code: "not_found", message: "no Discogs release matched the file's metadata" }
+}
+
+fn dg_get_release(mut gate: RateGate, token: str, id: u64) -> DgRelease needs { http.Client, std.sys.Clock } fails { AppError } {
+    let path: str = "/releases/"
+    std.text.push_u64(mut path, id)
+    dg_get_json<DgRelease>(mut gate, token, path)?
+}
+
+fn norm_track(s: str) -> str {
+    let out: str = std.text.lower(std.text.trim(s))
+    let res: str = ""
+    let pending_space: bool = false
+    for ch in out.chars() {
+        if ch == 32u32 {
+            if res.len > 0u64 { pending_space = true }
+        } else {
+            if pending_space {
+                res.push(" ")
+                pending_space = false
+            }
+            res.push_char(ch)
+        }
+    }
+    res
+}
+
+fn track_score(want: str, got: str) -> u64 {
+    if want == got { return 2u64 }
+    if want.len > 0u64 && got.len > 0u64 && (got.contains(want) || want.contains(got)) { return 1u64 }
+    0u64
+}
+
+fn is_audio_track(t: DgTrack) -> bool {
+    t.kind == "" || t.kind == "track"
+}
+
+/// Finds the file's track inside one medium's tracklist. Returns the hit or none.
+fn match_in_tracks(tracks: Vec<DgTrack>, want: str, disc: u64, disc_total: u64) -> Option<DgTrackHit> {
+    let w: str = norm_track(want)
+    if w.len == 0u64 { return .None }
+    let best: Option<DgTrackHit> = .None
+    let best_score: u64 = 0u64
+    let number: u64 = 0u64
+    let total: u64 = 0u64
+    for i in 0..tracks.len() {
+        let t: DgTrack = tracks[i].clone()
+        if is_audio_track(t) {
+            total += 1u64
+        }
+    }
+    for i in 0..tracks.len() {
+        let t: DgTrack = tracks[i].clone()
+        if !is_audio_track(t) { continue }
+        number += 1u64
+        let s: u64 = track_score(w, norm_track(t.title))
+        if s > best_score {
+            best_score = s
+            best = .Some(DgTrackHit {
+                number,
+                total,
+                disc,
+                disc_total,
+                title: t.title.clone(),
+                position: t.position.clone(),
+            })
+        }
+    }
+    best
+}
+
+/// Locates the file's track on the release. Prefers per-medium tracklists;
+/// falls back to the top-level tracklist segmented by medium sizes.
+fn match_release_track(rel: DgRelease, title: str) -> Option<DgTrackHit> {
+    if title.len == 0u64 || rel.media.len() == 0u64 {
+        if rel.media.len() == 0u64 {
+            return match_in_tracks(rel.tracklist, title, 0u64, 0u64)
+        }
+        return .None
+    }
+    let disc_total: u64 = rel.media.len()
+    for i in 0..rel.media.len() {
+        let m: DgMedium = rel.media[i].clone()
+        match m.tracklist {
+            .Some(tracks) => {
+                let hit: Option<DgTrackHit> = match_in_tracks(tracks, title, i + 1u64, disc_total)
+                if hit.is_some() { return hit }
+            },
+            .None => (),
+        }
+    }
+    // Fallback: segment the flat tracklist by each medium's position count.
+    let w: str = norm_track(title)
+    if w.len == 0u64 { return .None }
+    let offset: u64 = 0u64
+    for i in 0..rel.media.len() {
+        let m: DgMedium = rel.media[i].clone()
+        let seg: u64 = if m.positions.len() > 0u64 {
+            m.positions.len()
+        } else {
+            match m.tracklist {
+                .Some(tl) => tl.len(),
+                .None => 0u64,
+            }
+        }
+        if seg == 0u64 { continue }
+        let end: u64 = offset + seg
+        if end > rel.tracklist.len() { break }
+        // Score tracks inside this segment only.
+        let best_local: u64 = 0u64
+        let best_idx: u64 = std.u64.MAX
+        let j: u64 = offset
+        while j < end {
+            let t: DgTrack = rel.tracklist[j].clone()
+            if is_audio_track(t) {
+                let s: u64 = track_score(w, norm_track(t.title))
+                if s > best_local {
+                    best_local = s
+                    best_idx = j
+                }
+            }
+            j += 1u64
+        }
+        if best_idx != std.u64.MAX {
+            // Rank among audio tracks in the segment for the track number.
+            let number: u64 = 0u64
+            let k: u64 = offset
+            while k <= best_idx {
+                let t: DgTrack = rel.tracklist[k].clone()
+                if is_audio_track(t) {
+                    number += 1u64
+                }
+                k += 1u64
+            }
+            // Total = audio tracks in whole segment.
+            let seg_total: u64 = 0u64
+            k = offset
+            while k < end {
+                if is_audio_track(rel.tracklist[k].clone()) { seg_total += 1u64 }
+                k += 1u64
+            }
+            let t: DgTrack = rel.tracklist[best_idx].clone()
+            return .Some(DgTrackHit {
+                number,
+                total: seg_total,
+                disc: i + 1u64,
+                disc_total,
+                title: t.title.clone(),
+                position: t.position.clone(),
+            })
+        }
+        offset = end
+    }
+    .None
+}
+
+fn join_strs(items: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    let first: bool = true
+    for s in items {
+        if s.len == 0u64 { continue }
+        if !first { out.push(sep) }
+        out.push(s)
+        first = false
+    }
+    out
+}
+
+fn artist_names(rel: DgRelease) -> str {
+    let names: Vec<str> = []
+    for a in rel.artists {
+        if a.name.len > 0u64 { names.push(a.name.clone()) }
+    }
+    join_strs(names, ", ")
+}
+
+fn field_empty(c: Canonical, name: str) -> bool {
+    if name == "title" { return c.title.is_none() || c.title == .Some("") }
+    if name == "artist" { return c.artist.is_none() || c.artist == .Some("") }
+    if name == "album" { return c.album.is_none() || c.album == .Some("") }
+    if name == "album_artist" { return c.album_artist.is_none() || c.album_artist == .Some("") }
+    if name == "composer" { return c.composer.is_none() || c.composer == .Some("") }
+    if name == "comment" { return c.comment.is_none() || c.comment == .Some("") }
+    if name == "genre" { return c.genre.is_none() || c.genre == .Some("") }
+    if name == "date" { return c.date.is_none() || c.date == .Some("") }
+    if name == "year" { return c.year.is_none() || c.year == .Some("") }
+    if name == "lyrics" { return c.lyrics.is_none() || c.lyrics == .Some("") }
+    true
+}
+
+fn opt_empty(o: Option<u64>) -> bool {
+    o.is_none()
+}
+
+/// Builds a patch containing only fields that are empty in `c`, filled from the
+/// Discogs release. Returns the patch and the list of filled field names.
+fn dg_build_patch(c: Canonical, rel: DgRelease, hit: Option<DgTrackHit>) -> (Patch, Vec<str>) {
+    let p: Patch = Patch {
+        title: .None,
+        artist: .None,
+        album: .None,
+        album_artist: .None,
+        composer: .None,
+        comment: .None,
+        genre: .None,
+        track_number: .None,
+        track_total: .None,
+        disc_number: .None,
+        disc_total: .None,
+        date: .None,
+        year: .None,
+        lyrics: .None,
+        pictures: .None,
+        clear: .None,
+    }
+    let filled: Vec<str> = []
+    let names: str = artist_names(rel)
+    if names.len > 0u64 {
+        if field_empty(c, "artist") {
+            p.artist = .Some(names.clone())
+            filled.push("artist")
+        }
+        if field_empty(c, "album_artist") {
+            p.album_artist = .Some(names.clone())
+            filled.push("album_artist")
+        }
+    }
+    if rel.title.len > 0u64 && field_empty(c, "album") {
+        p.album = .Some(rel.title.clone())
+        filled.push("album")
+    }
+    if rel.released.len > 0u64 {
+        if field_empty(c, "date") {
+            p.date = .Some(rel.released.clone())
+            filled.push("date")
+        }
+        if field_empty(c, "year") {
+            let y: str = ""
+            for ch in rel.released.chars() {
+                if y.len() >= 4u64 { break }
+                y.push_char(ch)
+            }
+            if y.len() == 4u64 {
+                p.year = .Some(y)
+                filled.push("year")
+            }
+        }
+    }
+    let styles: str = join_strs(rel.styles, ", ")
+    let genres: str = join_strs(rel.genres, ", ")
+    let genre: str = if styles.len > 0u64 { styles } else { genres }
+    if genre.len > 0u64 && field_empty(c, "genre") {
+        p.genre = .Some(genre)
+        filled.push("genre")
+    }
+    for i in 0..rel.labels.len() {
+        let catno: str = rel.labels[i].catno.clone()
+        if catno.len > 0u64 {
+            if field_empty(c, "comment") {
+                p.comment = .Some(catno)
+                filled.push("comment")
+            }
+            break
+        }
+    }
+    match hit {
+        .Some(h) => {
+            if opt_empty(c.track_number) {
+                p.track_number = .Some(h.number)
+                filled.push("track_number")
+            }
+            if opt_empty(c.track_total) {
+                p.track_total = .Some(h.total)
+                filled.push("track_total")
+            }
+            if h.disc > 0u64 {
+                if opt_empty(c.disc_number) {
+                    p.disc_number = .Some(h.disc)
+                    filled.push("disc_number")
+                }
+                if opt_empty(c.disc_total) && h.disc_total > 1u64 {
+                    p.disc_total = .Some(h.disc_total)
+                    filled.push("disc_total")
+                }
+            }
+        },
+        .None => (),
+    }
+    (p, filled)
+}
+
+fn opt_str(o: Option<str>) -> str {
+    match o {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+/// Runs the full lookup: search, fetch release, match track, build patch.
+pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical) -> DgLookup needs { http.Client, std.sys.Clock } fails { AppError } {
+    let artist: str = opt_str(c.album_artist)
+    let artist2: str = if artist.len == 0u64 { opt_str(c.artist) } else { artist.clone() }
+    let album: str = opt_str(c.album)
+    let title: str = opt_str(c.title)
+    if artist2.len == 0u64 && album.len == 0u64 && title.len == 0u64 {
+        fail AppError { code: "bad_request", message: "file has no artist, album, or title to search Discogs" }
+    }
+    let query: DgQuery = DgQuery { artist: artist2, album: album, title: title.clone() }
+    let rel_id: u64 = dg_find_release(mut gate, token, query)?
+    let rel: DgRelease = dg_get_release(mut gate, token, rel_id)?
+    let hit: Option<DgTrackHit> = match_release_track(rel, title)
+    let (patch, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, hit)
+    DgLookup { release: rel, hit: hit, patch: patch, filled: filled }
+}
