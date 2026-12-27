@@ -1,0 +1,233 @@
+namespace bloodtag
+
+/// Unsigned big-endian helpers over a byte slice. Callers bounds-check first.
+pub fn be16(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() * 256u64 + d[at + 1u64].to_u64()
+}
+
+pub fn be24(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() * 65536u64 + d[at + 1u64].to_u64() * 256u64 + d[at + 2u64].to_u64()
+}
+
+pub fn be32(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() * 16777216u64 + d[at + 1u64].to_u64() * 65536u64 + d[at + 2u64].to_u64() * 256u64 + d[at + 3u64].to_u64()
+}
+
+pub fn le32(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() + d[at + 1u64].to_u64() * 256u64 + d[at + 2u64].to_u64() * 65536u64 + d[at + 3u64].to_u64() * 16777216u64
+}
+
+/// ID3v2 syncsafe integer: four bytes carrying seven bits each.
+pub fn synchsafe(d: [u8], at: u64) -> u64 {
+    (d[at].to_u64() & 127u64) * 2097152u64 + (d[at + 1u64].to_u64() & 127u64) * 16384u64 + (d[at + 2u64].to_u64() & 127u64) * 128u64 + (d[at + 3u64].to_u64() & 127u64)
+}
+
+pub fn push_be16(mut w: std.bytes.Writer, v: u64) {
+    w.push_u8(((v >> 8u64) & 255u64).to_u8())
+    w.push_u8((v & 255u64).to_u8())
+}
+
+pub fn push_be24(mut w: std.bytes.Writer, v: u64) {
+    w.push_u8(((v >> 16u64) & 255u64).to_u8())
+    w.push_u8(((v >> 8u64) & 255u64).to_u8())
+    w.push_u8((v & 255u64).to_u8())
+}
+
+pub fn push_be32(mut w: std.bytes.Writer, v: u64) {
+    w.push_u8(((v >> 24u64) & 255u64).to_u8())
+    w.push_u8(((v >> 16u64) & 255u64).to_u8())
+    w.push_u8(((v >> 8u64) & 255u64).to_u8())
+    w.push_u8((v & 255u64).to_u8())
+}
+
+pub fn push_le32(mut w: std.bytes.Writer, v: u64) {
+    w.push_u8((v & 255u64).to_u8())
+    w.push_u8(((v >> 8u64) & 255u64).to_u8())
+    w.push_u8(((v >> 16u64) & 255u64).to_u8())
+    w.push_u8(((v >> 24u64) & 255u64).to_u8())
+}
+
+pub fn push_synchsafe(mut w: std.bytes.Writer, v: u64) {
+    w.push_u8(((v >> 21u64) & 127u64).to_u8())
+    w.push_u8(((v >> 14u64) & 127u64).to_u8())
+    w.push_u8(((v >> 7u64) & 127u64).to_u8())
+    w.push_u8((v & 127u64).to_u8())
+}
+
+/// Appends the UTF-8 encoding of one Unicode scalar value.
+pub fn push_utf8_scalar(mut b: std.bytes.Bytes, cp: u64) {
+    if cp < 128u64 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 2048u64 {
+        b.push_byte((192u64 + (cp >> 6u64)).to_u8())
+        b.push_byte((128u64 + (cp & 63u64)).to_u8())
+    } else if cp < 65536u64 {
+        b.push_byte((224u64 + (cp >> 12u64)).to_u8())
+        b.push_byte((128u64 + ((cp >> 6u64) & 63u64)).to_u8())
+        b.push_byte((128u64 + (cp & 63u64)).to_u8())
+    } else {
+        b.push_byte((240u64 + (cp >> 18u64)).to_u8())
+        b.push_byte((128u64 + ((cp >> 12u64) & 63u64)).to_u8())
+        b.push_byte((128u64 + ((cp >> 6u64) & 63u64)).to_u8())
+        b.push_byte((128u64 + (cp & 63u64)).to_u8())
+    }
+}
+
+/// Converts ISO-8859-1 bytes to UTF-8 text.
+pub fn latin1_str(d: [u8]) -> str fails { std.Malformed } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len * 2u64)
+    for x in d {
+        if x < 128u8 {
+            b.push_byte(x)
+        } else {
+            push_utf8_scalar(mut b, x.to_u64() + 256u64)
+        }
+    }
+    b.to_str()?
+}
+
+/// Decodes UTF-16 code units to UTF-8 text. `be` selects big-endian when no BOM is present.
+pub fn utf16_str(d: [u8], be: bool) -> str fails { std.Malformed, AppError } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len * 2u64)
+    let big: bool = if d.len >= 2u64 && d[0u64] == 255u8 && d[1u64] == 254u8 {
+        false
+    } else if d.len >= 2u64 && d[0u64] == 254u8 && d[1u64] == 255u8 {
+        true
+    } else {
+        be
+    }
+    let start: u64 = if d.len >= 2u64 && ((d[0u64] == 255u8 && d[1u64] == 254u8) || (d[0u64] == 254u8 && d[1u64] == 255u8)) { 2u64 } else { 0u64 }
+    let i: u64 = start
+    while i + 1u64 < d.len {
+        let u: u64 = if big { be16(d, i) } else { d[i].to_u64() + d[i + 1u64].to_u64() * 256u64 }
+        if u >= 55296u64 && u <= 56319u64 {
+            if i + 3u64 >= d.len {
+                fail AppError { code: "malformed", message: "truncated UTF-16 surrogate" }
+            }
+            let v: u64 = if big { be16(d, i + 2u64) } else { d[i + 2u64].to_u64() + d[i + 3u64].to_u64() * 256u64 }
+            if v < 56320u64 || v > 57343u64 {
+                fail AppError { code: "malformed", message: "invalid UTF-16 surrogate pair" }
+            }
+            push_utf8_scalar(mut b, 65536u64 + ((u - 55296u64) * 1024u64) + (v - 56320u64))
+            i += 4u64
+        } else if u >= 56320u64 && u <= 57343u64 {
+            fail AppError { code: "malformed", message: "unpaired UTF-16 low surrogate" }
+        } else {
+            push_utf8_scalar(mut b, u)
+            i += 2u64
+        }
+    }
+    if i != d.len {
+        fail AppError { code: "malformed", message: "odd UTF-16 byte count" }
+    }
+    b.to_str()?
+}
+
+/// Byte length of the terminator for an ID3 text encoding.
+pub fn id3_term_len(enc: u64) -> u64 {
+    if enc == 1u64 || enc == 2u64 { 2u64 } else { 1u64 }
+}
+
+/// Finds the next ID3 string terminator at or after `at`, returning its byte offset.
+pub fn id3_find_term(d: [u8], at: u64, enc: u64) -> u64 {
+    if enc == 1u64 || enc == 2u64 {
+        loop (i: u64 = at) {
+            if i + 1u64 >= d.len {
+                break d.len
+            } else if d[i] == 0u8 && d[i + 1u64] == 0u8 {
+                break i
+            } else {
+                continue(i + 2u64)
+            }
+        }
+    } else {
+        std.bytes.find_byte(d, at, d.len, 0u8)
+    }
+}
+
+/// Decodes one ID3 text range in the encoding selected by `enc`.
+pub fn id3_decode_range(d: [u8], at: u64, end: u64, enc: u64) -> str fails { std.Malformed, AppError } {
+    if end <= at {
+        return ""
+    }
+    if enc == 0u64 {
+        latin1_str(d[at..end])?
+    } else if enc == 1u64 {
+        utf16_str(d[at..end], false)?
+    } else if enc == 2u64 {
+        utf16_str(d[at..end], true)?
+    } else if enc == 3u64 {
+        std.text.from_utf8_slice(d[at..end])?
+    } else {
+        fail AppError { code: "unsupported", message: "unsupported ID3 text encoding" }
+    }
+}
+
+/// Decodes all ID3 strings in a text frame body and joins them with "; ".
+pub fn id3_decode_text(body: [u8]) -> str fails { std.Malformed, AppError } {
+    if body.len == 0u64 {
+        return ""
+    }
+    let enc: u64 = body[0u64].to_u64()
+    if enc > 3u64 {
+        fail AppError { code: "unsupported", message: "unsupported ID3 text encoding" }
+    }
+    let tl: u64 = id3_term_len(enc)
+    let out: str = ""
+    let pos: u64 = 1u64
+    let first: bool = true
+    while pos < body.len {
+        let end: u64 = id3_find_term(body, pos, enc)
+        let value: str = id3_decode_range(body, pos, end, enc)?
+        if value.len > 0u64 {
+            if !first {
+                out.push("; ")
+            }
+            out.push(value)
+            first = false
+        }
+        if end >= body.len {
+            break
+        }
+        pos = end + tl
+    }
+    out
+}
+
+/// Encodes canonical text as an ID3v2.4 UTF-8 frame body.
+pub fn id3_encode_text_utf8(text: str) -> Vec<u8> {
+    let w: std.bytes.Writer = std.bytes.Writer.with_capacity(text.len + 1u64)
+    w.push_u8(3u8)
+    w.push_bytes(std.bytes.of_str(text))
+    w.into_vec()
+}
+
+/// Parses an ID3/TRCK-style `number/total` pair into optional components.
+pub fn parse_pair(value: str) -> (Option<u64>, Option<u64>) {
+    let parts: Vec<str> = value.split("/")
+    if parts.len() == 0u64 {
+        return (.None, .None)
+    }
+    let first: str = parts[0]
+    let second: Option<str> = if parts.len() > 1u64 { .Some(parts[1].clone()) } else { .None }
+    let n: Option<u64> = if first.len > 0u64 {
+        try { .Some(std.num.parse_u64(first)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    } else {
+        .None
+    }
+    let t: Option<u64> = match second {
+        .Some(s) if s.len() > 0u64 => try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None },
+        _ => .None,
+    }
+    (n, t)
+}
+
+/// Converts four ASCII bytes to a frame id string.
+pub fn ascii4(d: [u8], at: u64) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(d[at..at + 4u64])?
+}
+
+/// Returns whether a frame id is all zero padding.
+pub fn is_zero_id(d: [u8], at: u64) -> bool {
+    d[at] == 0u8 && d[at + 1u64] == 0u8 && d[at + 2u64] == 0u8 && d[at + 3u64] == 0u8
+}

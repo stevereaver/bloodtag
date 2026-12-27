@@ -1,0 +1,561 @@
+namespace bloodtag
+
+const MAX_INPUT: u64 = 536870912u64
+
+fn read_stdin() -> Vec<u8> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Stdio.read_in(mut buf)? == 0u64 { break }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+fn emit_json<T: std.Json>(x: T) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.json.encode<T>(x))?
+    std.sys.Stdio.write_out("\n")?
+}
+
+fn exit_for(code: str) -> u8 {
+    if code == "bad_request" || code == "invalid_json" { 2u8 }
+    else if code == "unsupported" || code == "unsafe" { 3u8 }
+    else if code == "verify_failed" { 4u8 }
+    else { 1u8 }
+}
+
+fn emit_error(command: str, move file: Option<str>, code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    let out: ErrOut = ErrOut {
+        ok: false,
+        command: command.clone(),
+        file,
+        error: ErrorBody { code: code.clone(), message: message.clone() },
+    }
+    let _ = try { emit_json(out)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+    exit_for(code)
+}
+
+fn fs_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { AppError } {
+    let v: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail AppError { code: "io_error", message: "cannot read file" },
+    }
+    if v.len() > MAX_INPUT {
+        fail AppError { code: "too_large", message: "input file exceeds size limit" }
+    }
+    v
+}
+
+fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn detect_format(path: str, data: [u8]) -> str fails { AppError } {
+    if path.ends_with(".flac") { return "flac" }
+    if path.ends_with(".mp3") { return "mp3" }
+    if data.len() >= 4u64 && data[0u64] == 102u8 && data[1u64] == 76u8 && data[2u64] == 65u64 && data[3u64] == 67u64 {
+        return "flac"
+    }
+    if data.len() >= 3u64 && data[0u64] == 73u8 && data[1u64] == 68u8 && data[2u64] == 51u8 {
+        return "mp3"
+    }
+    if data.len() >= 2u64 && data[0u64] & 224u8 == 224u8 {
+        return "mp3"
+    }
+    fail AppError { code: "unsupported", message: "unrecognized file format (expected MP3 or FLAC)" }
+}
+
+fn p_mp3(move data: Vec<u8>) -> Mp3Doc fails { AppError } {
+    try { parse_mp3(move data)? } catch {
+        std.Malformed { .. } => fail AppError { code: "malformed", message: "malformed MP3/ID3v2 data" },
+        _ => ?,
+    }
+}
+
+fn c_mp3(doc: Mp3Doc) -> Canonical fails { AppError } {
+    try { canonical_from_mp3(doc)? } catch {
+        std.Malformed { .. } => fail AppError { code: "malformed", message: "malformed ID3 text frame" },
+        _ => ?,
+    }
+}
+
+fn s_mp3(move doc: Mp3Doc, c: Canonical) -> Vec<u8> fails { AppError } {
+    try { serialize_mp3(move doc, c)? } catch {
+        std.NotFound { .. } => fail AppError { code: "io_error", message: "internal index error" },
+        _ => ?,
+    }
+}
+
+fn p_flac(move data: Vec<u8>) -> FlacDoc fails { AppError } {
+    try { parse_flac(move data)? } catch {
+        std.Malformed { .. } => fail AppError { code: "malformed", message: "malformed FLAC metadata" },
+        _ => ?,
+    }
+}
+
+fn ap_flac(move doc: FlacDoc, c: Canonical) -> FlacDoc fails { AppError } {
+    try { apply_patch_flac(move doc, c)? } catch {
+        std.NotFound { .. } => fail AppError { code: "io_error", message: "internal index error" },
+    }
+}
+
+fn s_flac(move doc: FlacDoc) -> Vec<u8> {
+    serialize_flac(move doc)
+}
+
+fn fields_out(c: Canonical) -> FieldsOut {
+    FieldsOut {
+        title: c.title.clone(),
+        artist: c.artist.clone(),
+        album: c.album.clone(),
+        album_artist: c.album_artist.clone(),
+        composer: c.composer.clone(),
+        comment: c.comment.clone(),
+        genre: c.genre.clone(),
+        track_number: c.track_number,
+        track_total: c.track_total,
+        disc_number: c.disc_number,
+        disc_total: c.disc_total,
+        date: c.date.clone(),
+        year: c.year.clone(),
+        lyrics: c.lyrics.clone(),
+    }
+}
+
+fn pictures_out(c: Canonical) -> Vec<PictureOut> {
+    let out: Vec<PictureOut> = []
+    for i in 0..c.pictures.len() {
+        let p = c.pictures[i].clone()
+        out.push(PictureOut {
+            kind: p.kind,
+            mime_type: p.mime_type,
+            description: p.description,
+            width: p.width,
+            height: p.height,
+            depth: p.depth,
+            colors: p.colors,
+        })
+    }
+    out
+}
+
+fn canonical_eq(a: Canonical, b: Canonical) -> bool {
+    if a.title != b.title || a.artist != b.artist || a.album != b.album || a.album_artist != b.album_artist
+        || a.composer != b.composer || a.comment != b.comment || a.genre != b.genre
+        || a.track_number != b.track_number || a.track_total != b.track_total
+        || a.disc_number != b.disc_number || a.disc_total != b.disc_total
+        || a.date != b.date || a.year != b.year || a.lyrics != b.lyrics {
+        return false
+    }
+    if a.pictures.len() != b.pictures.len() { return false }
+    for i in 0..a.pictures.len() {
+        let x = a.pictures[i].clone()
+        let y = b.pictures[i].clone()
+        if x.kind != y.kind || x.mime_type != y.mime_type || x.description != y.description { return false }
+    }
+    true
+}
+
+fn mp3_raw(doc: Mp3Doc) -> Vec<RawItem> {
+    let out: Vec<RawItem> = []
+    for i in 0..doc.frames.len() {
+        out.push(RawItem { id: doc.frames[i].id.clone(), size: doc.frames[i].body.len() })
+    }
+    out
+}
+
+fn flac_raw(doc: FlacDoc) -> Vec<RawItem> {
+    let out: Vec<RawItem> = []
+    for i in 0..doc.blocks.len() {
+        let id: str = "block:"
+        std.text.push_u64(mut id, doc.blocks[i].kind)
+        out.push(RawItem { id, size: doc.blocks[i].body.len() })
+    }
+    for i in 0..doc.fields.len() {
+        out.push(RawItem { id: doc.fields[i].name.clone(), size: doc.fields[i].value.len() })
+    }
+    out
+}
+
+fn version_str(major: u64) -> str {
+    if major == 3u64 { "2.3" } else { "2.4" }
+}
+
+/// Parses bytes already read from disk into a response for get/validate.
+fn inspect_bytes(file: str, move data: Vec<u8>, command: str) -> TagOk fails { AppError } {
+    let format: str = detect_format(file, data.view_of())?
+    if format == "flac" {
+        let doc: FlacDoc = p_flac(move data)?
+        let c: Canonical = canonical_from_flac(doc)
+        TagOk {
+            ok: true,
+            command: command.clone(),
+            file: file.clone(),
+            format,
+            version: .None,
+            id3v1: .None,
+            fields: fields_out(c),
+            pictures: pictures_out(c),
+            raw: flac_raw(doc),
+            unsupported: doc.unsupported.clone(),
+            warnings: doc.warnings.clone(),
+            backup: .None,
+            dry_run: false,
+        }
+    } else {
+        let doc: Mp3Doc = p_mp3(move data)?
+        let c: Canonical = c_mp3(doc)?
+        TagOk {
+            ok: true,
+            command: command.clone(),
+            file: file.clone(),
+            format,
+            version: .Some(version_str(doc.major)),
+            id3v1: .Some(doc.id3v1.is_some()),
+            fields: fields_out(c),
+            pictures: pictures_out(c),
+            raw: mp3_raw(doc),
+            unsupported: doc.unsupported.clone(),
+            warnings: doc.warnings.clone(),
+            backup: .None,
+            dry_run: false,
+        }
+    }
+}
+
+fn cmd_inspect(file: str, command: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let data: Vec<u8> = try { fs_read(file)? } catch {
+        e => return emit_error(command, .Some(file.clone()), e.code.clone(), e.message.clone()),
+    }
+    let resp: TagOk = try { inspect_bytes(file.clone(), data, command.clone())? } catch {
+        e => return emit_error(command, .Some(file.clone()), e.code.clone(), e.message.clone()),
+    }
+    try { emit_json(resp)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+}
+
+/// Mirrors parser date/year derivation so post-write verification compares like with like.
+fn derive_fields(move c: Canonical) -> Canonical {
+    if c.date.is_none() && c.year.is_some() {
+        c.date = c.year.clone()
+    }
+    if c.year.is_none() && c.date.is_some() {
+        let d = c.date.clone()
+        match d {
+            .Some(v) => {
+                let y: str = ""
+                for ch in v.chars() {
+                    if y.len() >= 4u64 { break }
+                    y.push_char(ch)
+                }
+                if y.len() == 4u64 { c.year = .Some(y) }
+            },
+            .None => (),
+        }
+    }
+    c
+}
+
+struct Prep {
+    bytes: Vec<u8>,
+    format: str,
+    canonical: Canonical,
+    fields: FieldsOut,
+    pictures: Vec<PictureOut>,
+    raw: Vec<RawItem>,
+    unsupported: Vec<str>,
+    warnings: Vec<str>,
+    version: Option<str>,
+    id3v1: Option<bool>,
+}
+
+/// Reads, parses, patches, serializes, and verifies candidate bytes without writing.
+fn prepare_set(path: str, move p: Patch) -> Prep needs { std.sys.Fs } fails { AppError } {
+    let data: Vec<u8> = fs_read(path)?
+    let format: str = detect_format(path, data.view_of())?
+    let pin: Option<Vec<PictureIn>> = p.pictures.clone()
+    let pics: Option<Vec<Picture>> = match pin {
+        .Some(v) => {
+            let r: Vec<Picture> = try { resolve_pictures(move v)? } catch {
+                std.sys.IoError { .. } => fail AppError { code: "io_error", message: "cannot read picture file" },
+                _ => ?,
+            }
+            .Some(r)
+        },
+        .None => .None,
+    }
+    if format == "flac" {
+        let doc: FlacDoc = p_flac(move data)?
+        let c0: Canonical = canonical_from_flac(doc)
+        let raw: Vec<RawItem> = flac_raw(doc)
+        let unsupported: Vec<str> = doc.unsupported.clone()
+        let warnings: Vec<str> = doc.warnings.clone()
+        let patched: Canonical = apply_patch(move c0, move p, pics)?
+        let next: Canonical = derive_fields(patched)
+        let doc2: FlacDoc = ap_flac(move doc, next)?
+        let bytes: Vec<u8> = s_flac(move doc2)
+        Prep {
+            bytes,
+            format,
+            canonical: next.clone(),
+            fields: fields_out(next),
+            pictures: pictures_out(next),
+            raw,
+            unsupported,
+            warnings,
+            version: .None,
+            id3v1: .None,
+        }
+    } else {
+        let doc: Mp3Doc = p_mp3(move data)?
+        let c0: Canonical = c_mp3(doc)?
+        let raw: Vec<RawItem> = mp3_raw(doc)
+        let unsupported: Vec<str> = doc.unsupported.clone()
+        let warnings: Vec<str> = doc.warnings.clone()
+        let version: Option<str> = .Some(version_str(doc.major))
+        let v1: Option<bool> = .Some(doc.id3v1.is_some())
+        let patched: Canonical = apply_patch(move c0, move p, pics)?
+        let next: Canonical = derive_fields(patched)
+        let doc2: Mp3Doc = apply_patch_mp3(move doc, next)
+        let bytes: Vec<u8> = s_mp3(move doc2, next.clone())?
+        Prep {
+            bytes,
+            format,
+            canonical: next.clone(),
+            fields: fields_out(next),
+            pictures: pictures_out(next),
+            raw,
+            unsupported,
+            warnings,
+            version,
+            id3v1: v1,
+        }
+    }
+}
+
+/// Reparses candidate bytes and compares canonical fields.
+fn verify_bytes(format: str, move bytes: Vec<u8>, want: Canonical) -> bool fails { AppError } {
+    if format == "flac" {
+        let doc: FlacDoc = p_flac(move bytes)?
+        let got: Canonical = canonical_from_flac(doc)
+        canonical_eq(got, want)
+    } else {
+        let doc: Mp3Doc = p_mp3(move bytes)?
+        let got: Canonical = c_mp3(doc)?
+        canonical_eq(got, want)
+    }
+}
+
+fn verify_file(path: str, format: str, want: Canonical) -> bool needs { std.sys.Fs } fails { AppError } {
+    let data: Vec<u8> = fs_read(path)?
+    verify_bytes(format, data, want)?
+}
+
+fn unique_backup(path: str) -> str needs { std.sys.Fs } {
+    let base: str = path.clone()
+    base.push(".bloodtag-backup")
+    if !path_exists(base.clone()) { return base }
+    let i: u64 = 1u64
+    loop {
+        let cand: str = base.clone()
+        cand.push("-")
+        std.text.push_u64(mut cand, i)
+        if !path_exists(cand.clone()) { return cand }
+        i += 1u64
+        if i > 1000u64 { return base }
+    }
+    base
+}
+
+fn prep_response(command: str, file: str, move prep: Prep, move backup: Option<str>, dry_run: bool) -> TagOk {
+    TagOk {
+        ok: true,
+        command: command.clone(),
+        file: file.clone(),
+        format: prep.format.clone(),
+        version: prep.version.clone(),
+        id3v1: prep.id3v1,
+        fields: prep.fields,
+        pictures: prep.pictures,
+        raw: prep.raw,
+        unsupported: prep.unsupported,
+        warnings: prep.warnings,
+        backup,
+        dry_run,
+    }
+}
+
+priv fn cmd_set(file: str, dry_run: bool, force: bool, no_backup: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let p: Patch = try { decode_patch()? } catch {
+        e => return emit_error("set", .Some(file.clone()), e.code.clone(), e.message.clone()),
+    }
+    let prep: Prep = try { prepare_set(file.clone(), p)? } catch {
+        e => return emit_error("set", .Some(file.clone()), e.code.clone(), e.message.clone()),
+    }
+    let command: str = "set"
+    if dry_run {
+        let resp: TagOk = prep_response(command, file, prep, .None, true)
+        try { emit_json(resp)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+    } else {
+        let backup: bool = !force && !no_backup
+        write_candidate(file, prep, command, backup)
+    }
+}
+
+fn write_candidate(path: str, move prep: Prep, command: str, backup: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let file: str = path.clone()
+    let bak: Option<str> = if backup { .Some(unique_backup(path)) } else { .None }
+    match bak.clone() {
+        .Some(b) => {
+            let _ = try { std.sys.Fs.copy_file(path, b)?; true } catch {
+                std.sys.IoError { .. } => {
+                    return emit_error(command, .Some(file.clone()), "io_error", "cannot create backup")
+                },
+            }
+        },
+        .None => (),
+    }
+    let werr: Option<AppError> = try {
+        std.sys.Fs.write_atomic(path, prep.bytes.view_of())?
+        std.Option.None
+    } catch {
+        std.sys.IoError { .. } => std.Option.Some { value: AppError { code: "io_error", message: "atomic write failed" } },
+    }
+    match werr {
+        .Some(e) => return emit_error(command, .Some(file.clone()), e.code.clone(), e.message.clone()),
+        .None => (),
+    }
+    let vok: bool = try { verify_file(path, prep.format.clone(), prep.canonical)? } catch {
+        AppError { .. } => false,
+    }
+    if !vok {
+        return emit_error(command, .Some(file.clone()), "verify_failed", "post-write verification failed")
+    }
+    let resp: TagOk = prep_response(command, file, prep, bak, false)
+    try { emit_json(resp)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+}
+
+fn decode_patch() -> Patch needs { std.sys.Stdio } fails { AppError } {
+    let buf: Vec<u8> = try { read_stdin()? } catch {
+        std.sys.IoError { .. } => fail AppError { code: "io_error", message: "cannot read stdin" },
+    }
+    try {
+        std.json.decode_bytes<Patch>(buf.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail AppError { code: "invalid_json", message: "stdin is not a valid patch object" },
+    }
+}
+
+fn decode_manifest(path: str) -> BatchManifest needs { std.sys.Fs } fails { AppError } {
+    let data: Vec<u8> = fs_read(path)?
+    try {
+        std.json.decode_bytes<BatchManifest>(data.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail AppError { code: "invalid_json", message: "manifest is not valid JSON" },
+    }
+}
+
+fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let m: BatchManifest = try { decode_manifest(path)? } catch {
+        e => return emit_error("batch", .Some(path.clone()), e.code.clone(), e.message.clone()),
+    }
+    let dry: bool = m.dry_run == .Some(true)
+    let force: bool = m.force == .Some(true)
+    let no_backup: bool = m.no_backup == .Some(true)
+    if m.operations.len() == 0u64 {
+        return emit_error("batch", .Some(path.clone()), "bad_request", "manifest has no operations")
+    }
+    let preps: Vec<Prep> = []
+    let files: Vec<str> = []
+    for i in 0..m.operations.len() {
+        let item_file: str = m.operations[i].file.clone()
+        let patch: Patch = m.operations[i].patch.clone()
+        let prep: Prep = try { prepare_set(item_file.clone(), patch)? } catch {
+            e => return emit_error("batch", .Some(item_file.clone()), e.code.clone(), e.message.clone()),
+        }
+        preps.push(prep)
+        files.push(item_file)
+    }
+    let backups: Vec<Option<str>> = []
+    if !dry && !force && !no_backup {
+        for i in 0..files.len() {
+            let b: str = unique_backup(files[i].clone())
+            let ok: bool = try { std.sys.Fs.copy_file(files[i].clone(), b.clone())?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !ok {
+                return emit_error("batch", .Some(files[i].clone()), "io_error", "cannot create backup")
+            }
+            backups.push(.Some(b))
+        }
+    } else {
+        for i in 0..files.len() { backups.push(.None) }
+    }
+    if !dry {
+        for i in 0..preps.len() {
+            let prep = preps[i].clone()
+            let f = files[i].clone()
+            let werr: Option<AppError> = try {
+                std.sys.Fs.write_atomic(f.clone(), prep.bytes.view_of())?
+                std.Option.None
+            } catch {
+                std.sys.IoError { .. } => std.Option.Some { value: AppError { code: "io_error", message: "atomic write failed" } },
+            }
+            match werr {
+                .Some(e) => return emit_error("batch", .Some(f.clone()), e.code.clone(), e.message.clone()),
+                .None => (),
+            }
+            let vok: bool = try { verify_file(f.clone(), prep.format.clone(), prep.canonical)? } catch {
+                AppError { .. } => false,
+            }
+            if !vok {
+                return emit_error("batch", .Some(f.clone()), "verify_failed", "post-write verification failed")
+            }
+        }
+    }
+    let results: Vec<TagOk> = []
+    for i in 0..preps.len() {
+        results.push(prep_response("set", files[i].clone(), preps[i].clone(), backups[i].clone(), dry))
+    }
+    let out: BatchOk = BatchOk { ok: true, command: "batch".clone(), results, dry_run: dry }
+    try { emit_json(out)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+}
+
+fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: bloodtag <get|set|validate|batch> [options] <file>")
+    std.sys.Stdio.eprintln("  get FILE | validate FILE                        inspect tags (JSON on stdout)")
+    std.sys.Stdio.eprintln("  set FILE [--dry-run] [--force] [--no-backup]   patch from JSON on stdin")
+    std.sys.Stdio.eprintln("  batch MANIFEST                                 apply manifest operations")
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
+        std.sys.Process.ignore_sigpipe()
+        let args: Vec<str> = std.os.args()
+        if args.len() < 1u64 {
+            return usage()
+        }
+        let command: str = args[0].clone()
+        if command == "get" || command == "validate" {
+            if args.len() < 2u64 { return usage() }
+            return cmd_inspect(args[1].clone(), command)
+        }
+        if command == "set" {
+            if args.len() < 2u64 { return usage() }
+            let dry: bool = false
+            let force: bool = false
+            let no_backup: bool = false
+            for i in 2u64..args.len() {
+                if args[i] == "--dry-run" { dry = true }
+                else if args[i] == "--force" { force = true }
+                else if args[i] == "--no-backup" { no_backup = true }
+                else {
+                    return emit_error("set", .Some(args[1].clone()), "bad_request", "unknown option")
+                }
+            }
+            return cmd_set(args[1].clone(), dry, force, no_backup)
+        }
+        if command == "batch" {
+            if args.len() < 2u64 { return usage() }
+            return cmd_batch(args[1].clone())
+        }
+        emit_error(command, .None, "bad_request", "unknown command")
+    }
+}

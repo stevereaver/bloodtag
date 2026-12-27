@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "bloodtag response",
+  "type": "object",
+  "required": ["ok", "command"],
+  "properties": {
+    "ok": { "type": "boolean" },
+    "command": { "type": "string", "enum": ["get", "set", "validate", "batch"] },
+    "file": { "type": ["string", "null"] },
+    "format": { "type": ["string", "null"], "enum": ["mp3", "flac", null] },
+    "version": { "type": ["string", "null"] },
+    "id3v1": { "type": ["boolean", "null"] },
+    "fields": {
+      "type": "object",
+      "properties": {
+        "title": { "type": ["string", "null"] },
+        "artist": { "type": ["string", "null"] },
+        "album": { "type": ["string", "null"] },
+        "album_artist": { "type": ["string", "null"] },
+        "composer": { "type": ["string", "null"] },
+        "comment": { "type": ["string", "null"] },
+        "genre": { "type": ["string", "null"] },
+        "track_number": { "type": ["integer", "null"] },
+        "track_total": { "type": ["integer", "null"] },
+        "disc_number": { "type": ["integer", "null"] },
+        "disc_total": { "type": ["integer", "null"] },
+        "date": { "type": ["string", "null"] },
+        "year": { "type": ["string", "null"] },
+        "lyrics": { "type": ["string", "null"] }
+      }
+    },
+    "pictures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "kind": { "type": "integer" },
+          "mime_type": { "type": "string" },
+          "description": { "type": "string" },
+          "width": { "type": "integer" },
+          "height": { "type": "integer" },
+          "depth": { "type": "integer" },
+          "colors": { "type": "integer" }
+        }
+      }
+    },
+    "raw": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "size": { "type": "integer" }
+        }
+      }
+    },
+    "unsupported": { "type": "array", "items": { "type": "string" } },
+    "warnings": { "type": "array", "items": { "type": "string" } },
+    "backup": { "type": ["string", "null"] },
+    "dry_run": { "type": "boolean" },
+    "results": { "type": "array" },
+    "error": {
+      "type": "object",
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" }
+      }
+    }
+  }
+}

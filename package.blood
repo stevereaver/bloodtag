@@ -1,0 +1,5 @@
+Package {
+    name: "bloodtag"
+    version: "0.1.0"
+    entry: "bloodtag.main"
+}

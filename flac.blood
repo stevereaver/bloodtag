@@ -1,0 +1,378 @@
+namespace bloodtag
+
+/// One Vorbis comment field (`NAME=value` split at the first `=`).
+pub struct VField {
+    pub name: str,
+    pub value: str,
+}
+
+/// One FLAC metadata block. `body` excludes the four-byte block header.
+pub struct FlacBlock {
+    pub kind: u64,
+    pub last: bool,
+    pub body: Vec<u8>,
+}
+
+/// Parsed FLAC file: metadata blocks, canonical Vorbis comments, pictures, and audio bytes.
+pub struct FlacDoc {
+    pub vendor: str,
+    pub fields: Vec<VField>,
+    pub pictures: Vec<Picture>,
+    pub blocks: Vec<FlacBlock>,
+    pub audio: Vec<u8>,
+    pub unsupported: Vec<str>,
+    pub warnings: Vec<str>,
+}
+
+fn is_vorbis_canonical(name: str) -> bool {
+    name == "TITLE" || name == "ARTIST" || name == "ALBUM" || name == "ALBUMARTIST" || name == "COMPOSER" || name == "COMMENT" || name == "GENRE" || name == "TRACKNUMBER" || name == "TRACKTOTAL" || name == "DISCNUMBER" || name == "DISCTOTAL" || name == "DATE" || name == "YEAR" || name == "LYRICS" || name == "UNSYNCEDLYRICS" || name == "LYRIC"
+}
+
+fn parse_vorbis(body: [u8]) -> (str, Vec<VField>) fails { AppError, std.Malformed } {
+    if body.len() < 8u64 {
+        fail AppError { code: "malformed", message: "truncated Vorbis comment" }
+    }
+    let  vendor_len: u64 = le32(body, 0u64)
+    if 4u64 + vendor_len + 4u64 > body.len() {
+        fail AppError { code: "malformed", message: "Vorbis vendor string exceeds block" }
+    }
+    let  vendor_at: u64 = 4u64
+    let  vendor_end: u64 = vendor_at + vendor_len
+    let  vendor: str = std.text.from_utf8_slice(body[vendor_at..vendor_end])?
+    let  count_at: u64 = vendor_end
+    let  count: u64 = le32(body, count_at)
+    let  fields: Vec<VField> = []
+    let pos: u64 = count_at + 4u64
+    for _ in 0..count {
+        if pos + 4u64 > body.len() {
+            fail AppError { code: "malformed", message: "truncated Vorbis field length" }
+        }
+        let  n: u64 = le32(body, pos)
+        pos += 4u64
+        if pos + n > body.len() {
+            fail AppError { code: "malformed", message: "Vorbis field exceeds block" }
+        }
+        let  entry: str = std.text.from_utf8_slice(body[pos..pos + n])?
+        pos += n
+        let  eq: u64 = try { entry.find("=")? } catch {
+            std.NotFound { .. } => fail AppError { code: "malformed", message: "Vorbis field lacks '='" },
+        }
+        let fname: str = entry[0u64..eq].clone()
+        let fvalue: str = entry[eq + 1u64..].clone()
+        fields.push(VField { name: fname, value: fvalue })
+    }
+    (vendor, fields)
+}
+
+fn parse_picture(body: [u8]) -> Picture fails { AppError, std.Malformed } {
+    if body.len() < 32u64 {
+        fail AppError { code: "malformed", message: "truncated FLAC picture" }
+    }
+    let  kind: u64 = be32(body, 0u64)
+    let  mime_len: u64 = be32(body, 4u64)
+    let  mime_at: u64 = 8u64
+    if mime_at + mime_len + 4u64 > body.len() {
+        fail AppError { code: "malformed", message: "FLAC picture MIME exceeds block" }
+    }
+    let  mime: str = std.text.from_utf8_slice(body[mime_at..mime_at + mime_len])?
+    let  desc_len_at: u64 = mime_at + mime_len
+    let  desc_len: u64 = be32(body, desc_len_at)
+    let  desc_at: u64 = desc_len_at + 4u64
+    if desc_at + desc_len + 16u64 > body.len() {
+        fail AppError { code: "malformed", message: "FLAC picture description exceeds block" }
+    }
+    let  description: str = std.text.from_utf8_slice(body[desc_at..desc_at + desc_len])?
+    let  dims_at: u64 = desc_at + desc_len
+    let  width: u64 = be32(body, dims_at)
+    let  height: u64 = be32(body, dims_at + 4u64)
+    let  depth: u64 = be32(body, dims_at + 8u64)
+    let  colors: u64 = be32(body, dims_at + 12u64)
+    let  data_len_at: u64 = dims_at + 16u64
+    let  data_len: u64 = be32(body, data_len_at)
+    let  data_at: u64 = data_len_at + 4u64
+    if data_at + data_len > body.len() {
+        fail AppError { code: "malformed", message: "FLAC picture data exceeds block" }
+    }
+    Picture {
+        kind,
+        mime_type: mime,
+        description,
+        data: body[data_at..data_at + data_len].to_vec(),
+        width,
+        height,
+        depth,
+        colors,
+    }
+}
+
+/// Parses a FLAC file and its metadata block chain.
+pub fn parse_flac(move data: Vec<u8>) -> FlacDoc fails { AppError, std.Malformed } {
+    if data.len() < 4u64 || data[0u64] != 102u8 || data[1u64] != 76u8 || data[2u64] != 97u8 || data[3u64] != 67u8 {
+        fail AppError { code: "unsupported", message: "not a FLAC file" }
+    }
+    let  blocks: Vec<FlacBlock> = []
+    let  pictures: Vec<Picture> = []
+    let  unsupported: Vec<str> = []
+    let  warnings: Vec<str> = []
+    let  vendor: str = ""
+    let  fields: Vec<VField> = []
+    let vorbis_seen: bool = false
+    let  pos: u64 = 4u64
+    let  audio_start: u64 = loop (p: u64 = pos) {
+        if p + 4u64 > data.len() {
+            fail AppError { code: "malformed", message: "truncated FLAC metadata header" }
+        }
+        let  first: u64 = data[p].to_u64()
+        let  kind: u64 = first & 127u64
+        let  last: bool = first >= 128u64
+        if kind == 127u64 {
+            fail AppError { code: "malformed", message: "forbidden FLAC metadata block type" }
+        }
+        let  blen: u64 = be24(data, p + 1u64)
+        let  bend: u64 = p + 4u64 + blen
+        if bend > data.len() {
+            fail AppError { code: "malformed", message: "FLAC metadata block exceeds file" }
+        }
+        let  body: Vec<u8> = data[p + 4u64..bend].to_vec()
+        if kind == 4u64 {
+            if vorbis_seen {
+                fail AppError { code: "unsupported", message: "multiple Vorbis comment blocks" }
+            }
+            vorbis_seen = true
+            let  (v, fs) = parse_vorbis(body.view_of())?
+            vendor = v
+            fields = fs
+        } else if kind == 6u64 {
+            let  pic: Picture = parse_picture(body.view_of())?
+            pictures.push(pic)
+        }
+        blocks.push(FlacBlock { kind, last, body })
+        if last {
+            break bend
+        } else {
+            continue(bend)
+        }
+    }
+    FlacDoc {
+        vendor,
+        fields,
+        pictures,
+        blocks,
+        audio: data[audio_start..data.len()].to_vec(),
+        unsupported,
+        warnings,
+    }
+}
+
+fn set_v(mut c: Canonical, name: str, move value: str) {
+    if name == "TITLE" { c.title = .Some(value) }
+    else if name == "ARTIST" { c.artist = .Some(value) }
+    else if name == "ALBUM" { c.album = .Some(value) }
+    else if name == "ALBUMARTIST" { c.album_artist = .Some(value) }
+    else if name == "COMPOSER" { c.composer = .Some(value) }
+    else if name == "COMMENT" { c.comment = .Some(value) }
+    else if name == "GENRE" { c.genre = .Some(value) }
+    else if name == "DATE" { c.date = .Some(value) }
+    else if name == "YEAR" { c.year = .Some(value) }
+    else if name == "LYRICS" || name == "UNSYNCEDLYRICS" || name == "LYRIC" { c.lyrics = .Some(value) }
+}
+
+/// Extracts canonical metadata from parsed FLAC Vorbis comments and pictures.
+pub fn canonical_from_flac(doc: FlacDoc) -> Canonical {
+    let  c: Canonical = std.Default.default()
+    c.pictures = doc.pictures.clone()
+    for i in 0..doc.fields.len() {
+        let  name: str = doc.fields[i].name.clone()
+        let  value: str = doc.fields[i].value.clone()
+        if name == "TRACKNUMBER" {
+            let  (n, t) = parse_pair(value)
+            c.track_number = n
+            if t.is_some() { c.track_total = t }
+        } else if name == "TRACKTOTAL" {
+            c.track_total = try { .Some(std.num.parse_u64(value)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        } else if name == "DISCNUMBER" {
+            let  (n, t) = parse_pair(value)
+            c.disc_number = n
+            if t.is_some() { c.disc_total = t }
+        } else if name == "DISCTOTAL" {
+            c.disc_total = try { .Some(std.num.parse_u64(value)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        } else if is_vorbis_canonical(name) {
+            set_v(mut c, name, move value)
+        }
+    }
+    if c.date.is_none() && c.year.is_some() {
+        let  y = c.year.clone()
+        match y {
+            .Some(v) => c.date = .Some(v),
+            .None => (),
+        }
+    }
+    if c.year.is_none() && c.date.is_some() {
+        let  d = c.date.clone()
+        match d {
+            .Some(v) => {
+                let  y: str = ""
+                for ch in v.chars() {
+                    if y.len() >= 4u64 { break }
+                    y.push_char(ch)
+                }
+                if y.len() == 4u64 { c.year = .Some(y) }
+            },
+            .None => (),
+        }
+    }
+    c
+}
+
+fn pair_value(n: Option<u64>, total: Option<u64>) -> str {
+    let  s: str = ""
+    let have: bool = false
+    match n {
+        .Some(v) => { std.text.push_u64(mut s, v); have = true },
+        .None => (),
+    }
+    match total {
+        .Some(v) => {
+            if have { s.push("/") }
+            std.text.push_u64(mut s, v)
+            have = true
+        },
+        .None => (),
+    }
+    if have { s } else { "" }
+}
+
+fn push_v(move fields: Vec<VField>, name: str, value: Option<str>) -> Vec<VField> {
+    match value {
+        .Some(v) => {
+            fields.push(VField { name: name.clone(), value: v.clone() })
+            fields
+        },
+        .None => fields,
+    }
+}
+
+fn push_v_num(move fields: Vec<VField>, name: str, value: Option<u64>) -> Vec<VField> {
+    match value {
+        .Some(v) => {
+            let  s: str = ""
+            std.text.push_u64(mut s, v)
+            fields.push(VField { name: name.clone(), value: s })
+            fields
+        },
+        .None => fields,
+    }
+}
+
+fn push_v_pair(move fields: Vec<VField>, name: str, n: Option<u64>, total: Option<u64>) -> Vec<VField> {
+    let  s: str = pair_value(n, total)
+    if s.len() > 0u64 {
+        fields.push(VField { name: name.clone(), value: s })
+    }
+    fields
+}
+
+/// Applies a canonical patch to a FLAC document, preserving unrelated blocks and fields.
+pub fn apply_patch_flac(move doc: FlacDoc, c: Canonical) -> FlacDoc fails { std.NotFound } {
+    let  kept_fields: Vec<VField> = []
+    for i in 0..doc.fields.len() {
+        let  name: str = doc.fields[i].name.clone()
+        if !is_vorbis_canonical(name) {
+            kept_fields.push(VField { name, value: doc.fields[i].value.clone() })
+        }
+    }
+    let fields = kept_fields
+    fields = push_v(move fields, "TITLE", c.title.clone())
+    fields = push_v(move fields, "ARTIST", c.artist.clone())
+    fields = push_v(move fields, "ALBUM", c.album.clone())
+    fields = push_v(move fields, "ALBUMARTIST", c.album_artist.clone())
+    fields = push_v(move fields, "COMPOSER", c.composer.clone())
+    fields = push_v(move fields, "COMMENT", c.comment.clone())
+    fields = push_v(move fields, "GENRE", c.genre.clone())
+    fields = push_v_pair(move fields, "TRACKNUMBER", c.track_number, c.track_total)
+    fields = push_v_pair(move fields, "DISCNUMBER", c.disc_number, c.disc_total)
+    let  date_value: Option<str> = if c.date.is_some() { c.date.clone() } else { c.year.clone() }
+    fields = push_v(move fields, "DATE", date_value)
+    fields = push_v(move fields, "LYRICS", c.lyrics.clone())
+    doc.fields = fields
+    doc.vendor = doc.vendor.clone()
+    let  kept_blocks: Vec<FlacBlock> = []
+    let insert_at: u64 = 1u64
+    let seen_meta: bool = false
+    for i in 0..doc.blocks.len() {
+        let  kind: u64 = doc.blocks[i].kind
+        if kind != 4u64 && kind != 6u64 {
+            kept_blocks.push(FlacBlock { kind, last: false, body: doc.blocks[i].body.clone() })
+        } else if !seen_meta {
+            seen_meta = true
+            insert_at = kept_blocks.len()
+        }
+    }
+    if !seen_meta { insert_at = kept_blocks.len() }
+    let blocks: Vec<FlacBlock> = []
+    for i in 0..insert_at { blocks.push(kept_blocks[i].clone()) }
+    blocks.push(FlacBlock { kind: 4u64, last: false, body: vorbis_body(doc.vendor.clone(), doc.fields.clone()) })
+    for i in 0..c.pictures.len() {
+        blocks.push(FlacBlock { kind: 6u64, last: false, body: picture_body(c.pictures[i].clone()) })
+    }
+    for i in insert_at..kept_blocks.len() { blocks.push(kept_blocks[i].clone()) }
+    if blocks.len() > 0u64 {
+        let  last_i: u64 = blocks.len() - 1u64
+        let  last_block = blocks[last_i].clone()
+        blocks.set(last_i, FlacBlock { kind: last_block.kind, last: true, body: last_block.body })?
+    }
+    doc.blocks = blocks
+    doc.pictures = c.pictures.clone()
+    doc
+}
+
+fn vorbis_body(vendor: str, fields: Vec<VField>) -> Vec<u8> {
+    let  w: std.bytes.Writer = std.bytes.Writer.new()
+    let  vb: Vec<u8> = std.bytes.of_str(vendor)
+    push_le32(mut w, vb.len())
+    w.push_bytes(vb)
+    push_le32(mut w, fields.len())
+    for i in 0..fields.len() {
+        let  entry: str = ""
+        entry.push(fields[i].name.clone())
+        entry.push("=")
+        entry.push(fields[i].value.clone())
+        let  eb: Vec<u8> = std.bytes.of_str(entry)
+        push_le32(mut w, eb.len())
+        w.push_bytes(eb)
+    }
+    w.into_vec()
+}
+
+fn picture_body(p: Picture) -> Vec<u8> {
+    let  w: std.bytes.Writer = std.bytes.Writer.with_capacity(p.data.len() + p.mime_type.len() + p.description.len() + 32u64)
+    push_be32(mut w, p.kind)
+    let  mime: Vec<u8> = std.bytes.of_str(p.mime_type)
+    push_be32(mut w, mime.len())
+    w.push_bytes(mime)
+    let  desc: Vec<u8> = std.bytes.of_str(p.description)
+    push_be32(mut w, desc.len())
+    w.push_bytes(desc)
+    push_be32(mut w, p.width)
+    push_be32(mut w, p.height)
+    push_be32(mut w, p.depth)
+    push_be32(mut w, p.colors)
+    push_be32(mut w, p.data.len())
+    w.push_bytes(p.data)
+    w.into_vec()
+}
+
+/// Serializes a FLAC document, preserving unrelated metadata blocks and audio bytes.
+pub fn serialize_flac(move doc: FlacDoc) -> Vec<u8> {
+    let  w: std.bytes.Writer = std.bytes.Writer.with_capacity(doc.audio.len() + 4096u64)
+    w.push_bytes(b"fLaC")
+    for i in 0..doc.blocks.len() {
+        let  b = doc.blocks[i].clone()
+        let  flag: u64 = if b.last { 128u64 } else { 0u64 }
+        w.push_u8((flag + b.kind).to_u8())
+        push_be24(mut w, b.body.len())
+        w.push_bytes(b.body)
+    }
+    w.push_bytes(doc.audio)
+    w.into_vec()
+}

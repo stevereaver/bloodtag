@@ -1,0 +1,147 @@
+namespace bloodtag
+
+fn push_ss(mut out: Vec<u8>, n: u64) {
+    out.push(((n >> 21u64) & 127u64).to_u8())
+    out.push(((n >> 14u64) & 127u64).to_u8())
+    out.push(((n >> 7u64) & 127u64).to_u8())
+    out.push((n & 127u64).to_u8())
+}
+
+fn frame(id: str, text: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push(3u8)
+    let tb: Vec<u8> = std.bytes.of_str(text)
+    body.push_bytes(tb)
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(id))
+    push_ss(mut out, body.len())
+    out.push(0u8)
+    out.push(0u8)
+    out.push_bytes(body)
+    out
+}
+
+fn mp3_fixture() -> Vec<u8> {
+    let tag: Vec<u8> = []
+    tag.push_bytes(frame("TIT2", "Song"))
+    tag.push_bytes(frame("TPE1", "Artist"))
+    tag.push_bytes(frame("TRCK", "3/12"))
+    let out: Vec<u8> = []
+    out.push_bytes(b"ID3")
+    out.push(4u8)
+    out.push(0u8)
+    out.push(0u8)
+    push_ss(mut out, tag.len())
+    out.push_bytes(tag)
+    out.push_bytes(b"\xff\xfb\x90\x64AUDIO-DATA")
+    out
+}
+
+fn test_vorbis_body() -> Vec<u8> {
+    let w: std.bytes.Writer = std.bytes.Writer.new()
+    let vendor: Vec<u8> = std.bytes.of_str("test")
+    push_le32(mut w, vendor.len())
+    w.push_bytes(vendor)
+    push_le32(mut w, 3u64)
+    let e1: Vec<u8> = std.bytes.of_str("TITLE=Song")
+    push_le32(mut w, e1.len())
+    w.push_bytes(e1)
+    let e2: Vec<u8> = std.bytes.of_str("ARTIST=Someone")
+    push_le32(mut w, e2.len())
+    w.push_bytes(e2)
+    let e3: Vec<u8> = std.bytes.of_str("TRACKNUMBER=2/9")
+    push_le32(mut w, e3.len())
+    w.push_bytes(e3)
+    w.into_vec()
+}
+
+fn flac_fixture() -> Vec<u8> {
+    let vb: Vec<u8> = test_vorbis_body()
+    let out: Vec<u8> = []
+    out.push_bytes(b"fLaC")
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(34u8)
+    for i in 0..34u64 { out.push(0u8) }
+    out.push(0x84u8)
+    let n: u64 = vb.len()
+    out.push(((n >> 16u64) & 255u64).to_u8())
+    out.push(((n >> 8u64) & 255u64).to_u8())
+    out.push((n & 255u64).to_u8())
+    out.push_bytes(vb)
+    out.push_bytes(b"FLAC-AUDIO")
+    out
+}
+
+test "mp3 fixture sanity" {
+    let doc: Mp3Doc = parse_mp3(mp3_fixture())?
+    assert doc.has_tag
+    assert doc.frames.len() == 3u64
+}
+
+test "parse_mp3 extracts canonical fields" {
+    let doc: Mp3Doc = parse_mp3(mp3_fixture())?
+    assert doc.has_tag
+    assert doc.major == 4u64
+    let c: Canonical = canonical_from_mp3(doc)?
+    assert c.title.is_some()
+    assert c.artist.is_some()
+    assert c.track_number == .Some(3u64)
+    assert c.track_total == .Some(12u64)
+}
+
+test "rewrite_mp3 preserves audio and updates fields" {
+    let data: Vec<u8> = mp3_fixture()
+    let doc: Mp3Doc = parse_mp3(data)?
+    let nc: Canonical = canonical_from_mp3(doc)?
+    let doc2: Mp3Doc = apply_patch_mp3(doc, nc)
+    let bytes: Vec<u8> = serialize_mp3(doc2, nc)?
+    let doc3: Mp3Doc = parse_mp3(bytes)?
+    let c3: Canonical = canonical_from_mp3(doc3)?
+    assert c3.title == .Some("Song")
+    assert doc3.audio == b"\xff\xfb\x90\x64AUDIO-DATA"
+}
+
+test "flac fixture sanity" {
+    let doc: FlacDoc = parse_flac(flac_fixture())?
+    assert doc.fields.len() == 3u64
+    assert doc.blocks.len() == 2u64
+}
+
+test "parse_flac extracts vorbis comments" {
+    let doc: FlacDoc = parse_flac(flac_fixture())?
+    let c: Canonical = canonical_from_flac(doc)
+    assert c.title == .Some("Song")
+    assert c.artist == .Some("Someone")
+    assert c.track_number == .Some(2u64)
+    assert c.track_total == .Some(9u64)
+}
+
+test "flac roundtrip preserves audio and updates fields" {
+    let doc: FlacDoc = parse_flac(flac_fixture())?
+    let c: Canonical = canonical_from_flac(doc)
+    let doc2: FlacDoc = apply_patch_flac(doc, c)?
+    let bytes: Vec<u8> = serialize_flac(doc2)
+    let doc3: FlacDoc = parse_flac(bytes)?
+    let c3: Canonical = canonical_from_flac(doc3)
+    assert c3.title == .Some("Song")
+    assert c3.artist == .Some("Someone")
+    assert doc3.audio == b"FLAC-AUDIO"
+}
+
+test "parse_pair splits number/total" {
+    let (n, t) = parse_pair("3/12")
+    assert n == .Some(3u64)
+    assert t == .Some(12u64)
+    let (n2, t2) = parse_pair("7")
+    assert n2 == .Some(7u64)
+    assert t2 == .None
+}
+
+test "latin1 and utf16 decode" {
+    let s: str = latin1_str(b"caf\xe9")?
+    assert s.len() > 0u64
+    let u: str = utf16_str(b"\xff\xfeH\x00i\x00", false)?
+    assert u == "Hi"
+}

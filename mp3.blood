@@ -1,0 +1,426 @@
+namespace bloodtag
+
+/// One raw ID3v2 frame. `body` is preserved byte-for-byte for unsupported frames.
+pub struct Mp3Frame {
+    pub id: str,
+    pub flags: u64,
+    pub body: Vec<u8>,
+}
+
+/// Parsed MP3 container: an optional ID3v2 tag plus audio bytes and an optional ID3v1 tag.
+pub struct Mp3Doc {
+    pub has_tag: bool,
+    pub major: u64,
+    pub flags: u64,
+    pub frames: Vec<Mp3Frame>,
+    pub audio: Vec<u8>,
+    pub id3v1: Option<Vec<u8>>,
+    pub unsupported: Vec<str>,
+    pub warnings: Vec<str>,
+}
+
+const CANONICAL_TEXT: [str; 9] = ["TIT2", "TPE1", "TALB", "TPE2", "TCOM", "TCON", "TRCK", "TPOS", "TDRC"]
+const LEGACY_YEAR: str = "TYER"
+
+fn is_canonical_id(id: str) -> bool {
+    for x in CANONICAL_TEXT {
+        if id == x { return true }
+    }
+    id == "COMM" || id == "USLT" || id == "APIC" || id == LEGACY_YEAR
+}
+
+fn frame_flag_safe(flags: u64) -> bool {
+    flags & 12u64 == 0u64 && flags & 16u64 == 0u64
+}
+
+fn split_id3v1(move data: Vec<u8>) -> (Vec<u8>, Option<Vec<u8>>) {
+    if data.len() >= 128u64 {
+        let at: u64 = data.len() - 128u64
+        if data[at] == 84u8 && data[at + 1u64] == 65u8 && data[at + 2u64] == 71u8 {
+            return (data.slice(0, at), .Some(data.slice(at, data.len())))
+        }
+    }
+    (data, .None)
+}
+
+/// Parses an MP3 file. Files without ID3v2 are accepted so `set` can prepend a tag.
+pub fn parse_mp3(move data: Vec<u8>) -> Mp3Doc fails { AppError, std.Malformed } {
+    let (body, v1) = split_id3v1(move data)
+    if body.len() < 10u64 || body[0u64] != 73u8 || body[1u64] != 68u8 || body[2u64] != 51u8 {
+        return Mp3Doc { has_tag: false, major: 0u64, flags: 0u64, frames: [], audio: body, id3v1: v1, unsupported: [], warnings: [] }
+    }
+    let major: u64 = body[3u64].to_u64()
+    if major != 3u64 && major != 4u64 {
+        fail AppError { code: "unsupported", message: "unsupported ID3v2 major version" }
+    }
+    let flags: u64 = body[5u64].to_u64()
+    if flags & 64u64 != 0u64 {
+        fail AppError { code: "unsupported", message: "ID3v2 extended headers are not supported" }
+    }
+    if flags & 128u64 != 0u64 {
+        fail AppError { code: "unsupported", message: "ID3v2 unsynchronisation is not supported" }
+    }
+    let size: u64 = synchsafe(body, 6u64)
+    let tag_end: u64 = 10u64 + size
+    let audio_start: u64 = tag_end
+    if flags & 16u64 != 0u64 {
+        if tag_end + 10u64 > body.len() {
+            fail AppError { code: "malformed", message: "ID3v2 footer exceeds file" }
+        }
+        audio_start = tag_end + 10u64
+    }
+    if audio_start > body.len() {
+        fail AppError { code: "malformed", message: "ID3v2 tag exceeds file" }
+    }
+    let frames: Vec<Mp3Frame> = []
+    let unsupported: Vec<str> = []
+    let warnings: Vec<str> = []
+    let pos: u64 = 10u64
+    while pos + 10u64 <= tag_end {
+        if is_zero_id(body, pos) { break }
+        let id: str = ascii4(body, pos)?
+        let fsize: u64 = if major == 4u64 { synchsafe(body, pos + 4u64) } else { be32(body, pos + 4u64) }
+        let fflags: u64 = be16(body, pos + 8u64)
+        if !frame_flag_safe(fflags) {
+            fail AppError { code: "unsupported", message: "ID3 frame compression, encryption, or grouping is not supported" }
+        }
+        let bend: u64 = pos + 10u64 + fsize
+        if bend > tag_end {
+            fail AppError { code: "malformed", message: "ID3 frame exceeds tag" }
+        }
+        frames.push(Mp3Frame { id: id.clone(), flags: fflags, body: body[pos + 10u64..bend].to_vec() })
+        if !is_canonical_id(id) && !unsupported.contains(id.clone()) {
+            unsupported.push(id.clone())
+        }
+        pos = bend
+    }
+    Mp3Doc {
+        has_tag: true,
+        major,
+        flags,
+        frames,
+        audio: body[audio_start..body.len()].to_vec(),
+        id3v1: v1,
+        unsupported,
+        warnings,
+    }
+}
+
+fn set_text(mut c: Canonical, id: str, move value: str) {
+    if id == "TIT2" { c.title = .Some(value) }
+    else if id == "TPE1" { c.artist = .Some(value) }
+    else if id == "TALB" { c.album = .Some(value) }
+    else if id == "TPE2" { c.album_artist = .Some(value) }
+    else if id == "TCOM" { c.composer = .Some(value) }
+    else if id == "TCON" { c.genre = .Some(value) }
+    else if id == LEGACY_YEAR { c.year = .Some(value) }
+    else if id == "TDRC" { c.date = .Some(value) }
+}
+
+fn parse_uslt(body: [u8]) -> str fails { std.Malformed, AppError } {
+    if body.len < 5u64 { return "" }
+    let enc: u64 = body[0u64].to_u64()
+    let desc_at: u64 = 4u64
+    let end: u64 = id3_find_term(body, desc_at, enc)
+    let tl: u64 = id3_term_len(enc)
+    if end + tl > body.len { return "" }
+    id3_decode_range(body, end + tl, body.len, enc)?
+}
+
+fn parse_comm(body: [u8]) -> str fails { std.Malformed, AppError } {
+    if body.len < 5u64 { return "" }
+    let enc: u64 = body[0u64].to_u64()
+    let end: u64 = id3_find_term(body, 4u64, enc)
+    let tl: u64 = id3_term_len(enc)
+    if end + tl > body.len { return "" }
+    id3_decode_range(body, end + tl, body.len, enc)?
+}
+
+fn parse_apic(body: [u8]) -> Picture fails { std.Malformed, AppError } {
+    if body.len < 3u64 {
+        fail AppError { code: "malformed", message: "truncated APIC frame" }
+    }
+    let enc: u64 = body[0u64].to_u64()
+    if enc > 3u64 {
+        fail AppError { code: "unsupported", message: "unsupported APIC text encoding" }
+    }
+    let mime_end: u64 = std.bytes.find_byte(body, 1u64, body.len, 0u8)
+    if mime_end >= body.len || mime_end + 2u64 > body.len {
+        fail AppError { code: "malformed", message: "truncated APIC MIME type" }
+    }
+    let mime: str = std.text.from_utf8_slice(body[1u64..mime_end])?
+    let kind: u64 = body[mime_end + 1u64].to_u64()
+    let tl: u64 = id3_term_len(enc)
+    let desc_end: u64 = id3_find_term(body, mime_end + 2u64, enc)
+    if desc_end + tl > body.len {
+        fail AppError { code: "malformed", message: "truncated APIC description" }
+    }
+    let description: str = id3_decode_range(body, mime_end + 2u64, desc_end, enc)?
+    let data_at: u64 = desc_end + tl
+    Picture {
+        kind,
+        mime_type: mime,
+        description,
+        data: body[data_at..body.len].to_vec(),
+        width: 0u64,
+        height: 0u64,
+        depth: 0u64,
+        colors: 0u64,
+    }
+}
+
+/// Extracts canonical metadata from parsed ID3v2 frames.
+pub fn canonical_from_mp3(doc: Mp3Doc) -> Canonical fails { std.Malformed, AppError } {
+    let c: Canonical = std.Default.default()
+    for f in doc.frames {
+        if f.id == "COMM" {
+            let text: str = parse_comm(f.body.view_of())?
+            if text.len > 0u64 { c.comment = .Some(text) }
+        } else if f.id == "USLT" {
+            let text: str = parse_uslt(f.body.view_of())?
+            if text.len > 0u64 { c.lyrics = .Some(text) }
+        } else if f.id == "APIC" {
+            let p: Picture = parse_apic(f.body.view_of())?
+            c.pictures.push(p)
+        } else if f.id == "TRCK" || f.id == "TPOS" {
+            let text: str = id3_decode_text(f.body.view_of())?
+            let (n, t) = parse_pair(text)
+            if f.id == "TRCK" {
+                c.track_number = n
+                c.track_total = t
+            } else {
+                c.disc_number = n
+                c.disc_total = t
+            }
+        } else if is_canonical_id(f.id) || f.id == LEGACY_YEAR {
+            let text: str = id3_decode_text(f.body.view_of())?
+            if text.len > 0u64 {
+                set_text(mut c, f.id, text)
+            }
+        }
+    }
+    if c.date.is_none() && c.year.is_some() {
+        let y = c.year
+        match y {
+            .Some(v) => c.date = .Some(v.clone()),
+            .None => (),
+        }
+    }
+    if c.year.is_none() && c.date.is_some() {
+        let d = c.date
+        match d {
+            .Some(v) => {
+                let y: str = ""
+                for ch in v.chars() {
+                    if y.len() >= 4u64 { break }
+                    y.push_char(ch)
+                }
+                if y.len() == 4u64 { c.year = .Some(y) }
+            },
+            .None => (),
+        }
+    }
+    c
+}
+
+fn text_frame(id: str, text: str) -> Mp3Frame {
+    Mp3Frame { id: id.clone(), flags: 0u64, body: id3_encode_text_utf8(text) }
+}
+
+fn pair_frame(id: str, n: Option<u64>, total: Option<u64>) -> Option<Mp3Frame> {
+    let s: str = ""
+    let have: bool = false
+    match n {
+        .Some(v) => { std.text.push_u64(mut s, v); have = true },
+        .None => (),
+    }
+    match total {
+        .Some(v) => {
+            s.push("/")
+            std.text.push_u64(mut s, v)
+            have = true
+        },
+        .None => (),
+    }
+    if have {
+        .Some(text_frame(id, s))
+    } else {
+        .None
+    }
+}
+
+fn uslt_frame(text: str) -> Mp3Frame {
+    let w: std.bytes.Writer = std.bytes.Writer.with_capacity(text.len + 8u64)
+    w.push_u8(3u8)
+    w.push_bytes(b"eng")
+    w.push_u8(0u8)
+    w.push_bytes(std.bytes.of_str(text))
+    Mp3Frame { id: "USLT".clone(), flags: 0u64, body: w.into_vec() }
+}
+
+fn comm_frame(text: str) -> Mp3Frame {
+    let w: std.bytes.Writer = std.bytes.Writer.with_capacity(text.len + 8u64)
+    w.push_u8(3u8)
+    w.push_bytes(b"eng")
+    w.push_u8(0u8)
+    w.push_bytes(std.bytes.of_str(text))
+    Mp3Frame { id: "COMM".clone(), flags: 0u64, body: w.into_vec() }
+}
+
+fn apic_frame(p: Picture) -> Mp3Frame {
+    let w: std.bytes.Writer = std.bytes.Writer.with_capacity(p.data.len() + p.mime_type.len() + p.description.len() + 16u64)
+    w.push_u8(3u8)
+    w.push_bytes(std.bytes.of_str(p.mime_type))
+    w.push_u8(0u8)
+    w.push_u8(p.kind.to_u8())
+    w.push_bytes(std.bytes.of_str(p.description))
+    w.push_u8(0u8)
+    w.push_bytes(p.data)
+    Mp3Frame { id: "APIC".clone(), flags: 0u64, body: w.into_vec() }
+}
+
+fn push_opt_frame(move frames: Vec<Mp3Frame>, id: str, value: Option<str>) -> Vec<Mp3Frame> {
+    match value {
+        .Some(v) => {
+            frames.push(text_frame(id, v))
+            frames
+        },
+        .None => frames,
+    }
+}
+
+fn push_pair(move frames: Vec<Mp3Frame>, id: str, n: Option<u64>, total: Option<u64>) -> Vec<Mp3Frame> {
+    match pair_frame(id, n, total) {
+        .Some(f) => {
+            frames.push(f)
+            frames
+        },
+        .None => frames,
+    }
+}
+
+/// Applies a resolved canonical patch to an MP3 document and returns the document with rewritten frames.
+pub fn apply_patch_mp3(move doc: Mp3Doc, c: Canonical) -> Mp3Doc {
+    let out: Vec<Mp3Frame> = []
+    for i in 0..doc.frames.len() {
+        let id: str = doc.frames[i].id.clone()
+        if !is_canonical_id(id.clone()) && id != LEGACY_YEAR {
+            out.push(Mp3Frame { id, flags: doc.frames[i].flags, body: doc.frames[i].body.clone() })
+        }
+    }
+    let frames = out
+    frames = push_opt_frame(move frames, "TIT2", c.title.clone())
+    frames = push_opt_frame(move frames, "TPE1", c.artist.clone())
+    frames = push_opt_frame(move frames, "TALB", c.album.clone())
+    frames = push_opt_frame(move frames, "TPE2", c.album_artist.clone())
+    frames = push_opt_frame(move frames, "TCOM", c.composer.clone())
+    frames = push_opt_frame(move frames, "TCON", c.genre.clone())
+    frames = push_pair(move frames, "TRCK", c.track_number, c.track_total)
+    frames = push_pair(move frames, "TPOS", c.disc_number, c.disc_total)
+    let date_value: Option<str> = if c.date.is_some() { c.date.clone() } else { c.year.clone() }
+    frames = push_opt_frame(move frames, "TDRC", date_value)
+    match c.comment.clone() {
+        .Some(v) => frames.push(comm_frame(v)),
+        .None => (),
+    }
+    match c.lyrics.clone() {
+        .Some(v) => frames.push(uslt_frame(v)),
+        .None => (),
+    }
+    for i in 0..c.pictures.len() {
+        frames.push(apic_frame(c.pictures[i].clone()))
+    }
+    doc.frames = frames
+    doc
+}
+
+fn latin1_field(s: str, width: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n: u64 = 0u64
+    for ch in s.chars() {
+        if n >= width { break }
+        if ch <= 255u64 {
+            let t: str = std.text.from_scalar(ch)
+            let bs: Vec<u8> = std.bytes.of_str(t)
+            if bs.len() > 0u64 {
+                out.push(bs[0])
+                n += 1u64
+            }
+        } else {
+            out.push(63u8)
+            n += 1u64
+        }
+    }
+    while n < width {
+        out.push(0u8)
+        n += 1u64
+    }
+    out
+}
+
+fn put_id3v1_field(move dst: Vec<u8>, at: u64, value: Option<str>, width: u64) -> Vec<u8> fails { std.NotFound } {
+    let text: str = match value {
+        .Some(v) => v,
+        .None => "",
+    }
+    let bytes: Vec<u8> = latin1_field(text, width)
+    let i: u64 = 0u64
+    while i < width && i < bytes.len() {
+        dst.set(at + i, bytes[i])?
+        i += 1u64
+    }
+    dst
+}
+
+fn sync_id3v1(v1: Vec<u8>, c: Canonical) -> Vec<u8> fails { std.NotFound } {
+    let out: Vec<u8> = v1.clone()
+    if out.len() < 128u64 { return out }
+    let next = put_id3v1_field(move out, 3u64, c.title.clone(), 30u64)?
+    let next = put_id3v1_field(move next, 33u64, c.artist.clone(), 30u64)?
+    let next = put_id3v1_field(move next, 63u64, c.album.clone(), 30u64)?
+    let year_value: Option<str> = if c.year.is_some() { c.year.clone() } else { c.date.clone() }
+    let next = put_id3v1_field(move next, 93u64, year_value, 4u64)?
+    let next = put_id3v1_field(move next, 97u64, c.comment.clone(), 28u64)?
+    match c.genre.clone() {
+        .Some(g) => {
+            let n: u64 = try { std.num.parse_u64(g)? } catch { std.Malformed { .. } => 255u64, std.Overflow { .. } => 255u64 }
+            if n <= 255u64 { next.set(125u64, n.to_u8())? }
+        },
+        .None => (),
+    }
+    next
+}
+
+/// Serializes an MP3 document as ID3v2.4 followed by audio and optional synced ID3v1.
+pub fn serialize_mp3(move doc: Mp3Doc, c: Canonical) -> Vec<u8> fails { AppError, std.NotFound } {
+    let body: std.bytes.Writer = std.bytes.Writer.new()
+    for i in 0..doc.frames.len() {
+        body.push_bytes(std.bytes.of_str(doc.frames[i].id.clone()))
+        push_synchsafe(mut body, doc.frames[i].body.len())
+        push_be16(mut body, doc.frames[i].flags)
+        body.push_bytes(doc.frames[i].body)
+    }
+    if body.len() > 268435455u64 {
+        fail AppError { code: "too_large", message: "ID3v2 tag exceeds maximum size" }
+    }
+    let out: std.bytes.Writer = std.bytes.Writer.with_capacity(body.len() + doc.audio.len() + 140u64)
+    out.push_bytes(b"ID3")
+    out.push_u8(4u8)
+    out.push_u8(0u8)
+    out.push_u8(0u8)
+    push_synchsafe(mut out, body.len())
+    out.push_bytes(body.into_vec())
+    out.push_bytes(doc.audio)
+    match doc.id3v1.clone() {
+        .Some(v1) => out.push_bytes(sync_id3v1(v1, c)?),
+        .None => (),
+    }
+    out.into_vec()
+}
+
+/// Parses, patches, serializes, and reparses an MP3 byte string.
+pub fn rewrite_mp3(move data: Vec<u8>, c: Canonical) -> Vec<u8> fails { AppError, std.Malformed, std.NotFound } {
+    let doc: Mp3Doc = parse_mp3(move data)?
+    let doc: Mp3Doc = apply_patch_mp3(move doc, c)
+    serialize_mp3(move doc, c)?
+}

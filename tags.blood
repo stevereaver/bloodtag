@@ -1,0 +1,110 @@
+namespace bloodtag
+
+/// Clears one canonical field by wire name. Returns false for an unknown name.
+pub fn clear_field(mut c: Canonical, name: str) -> bool {
+    if name == "title" { c.title = .None }
+    else if name == "artist" { c.artist = .None }
+    else if name == "album" { c.album = .None }
+    else if name == "album_artist" { c.album_artist = .None }
+    else if name == "composer" { c.composer = .None }
+    else if name == "comment" { c.comment = .None }
+    else if name == "genre" { c.genre = .None }
+    else if name == "track_number" { c.track_number = .None }
+    else if name == "track_total" { c.track_total = .None }
+    else if name == "disc_number" { c.disc_number = .None }
+    else if name == "disc_total" { c.disc_total = .None }
+    else if name == "date" { c.date = .None }
+    else if name == "year" { c.year = .None }
+    else if name == "lyrics" { c.lyrics = .None }
+    else if name == "pictures" { c.pictures = [] }
+    else { return false }
+    true
+}
+
+/// Applies scalar patch fields and `clear` names to an existing canonical value.
+pub fn apply_scalar_patch(move c: Canonical, move p: Patch) -> Canonical fails { AppError } {
+    match p.clear {
+        .Some(names) => {
+            for name in names {
+                if !clear_field(mut c, name) {
+                    fail AppError { code: "bad_request", message: "unknown clear field" }
+                }
+            }
+        },
+        .None => (),
+    }
+    if p.title.is_some() { c.title = p.title }
+    if p.artist.is_some() { c.artist = p.artist }
+    if p.album.is_some() { c.album = p.album }
+    if p.album_artist.is_some() { c.album_artist = p.album_artist }
+    if p.composer.is_some() { c.composer = p.composer }
+    if p.comment.is_some() { c.comment = p.comment }
+    if p.genre.is_some() { c.genre = p.genre }
+    if p.track_number.is_some() { c.track_number = p.track_number }
+    if p.track_total.is_some() { c.track_total = p.track_total }
+    if p.disc_number.is_some() { c.disc_number = p.disc_number }
+    if p.disc_total.is_some() { c.disc_total = p.disc_total }
+    if p.date.is_some() { c.date = p.date }
+    if p.year.is_some() { c.year = p.year }
+    if p.lyrics.is_some() { c.lyrics = p.lyrics }
+    c
+}
+
+fn valid_picture_mime(mime: str) -> bool {
+    mime.starts_with("image/") && mime.len() > 6u64
+}
+
+/// Resolves picture inputs from base64 or filesystem paths.
+pub fn resolve_pictures(move inputs: Vec<PictureIn>) -> Vec<Picture> needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    let out: Vec<Picture> = []
+    for item in inputs {
+        let have_b64: bool = item.data_base64.is_some()
+        let have_path: bool = item.path.is_some()
+        if have_b64 == have_path {
+            fail AppError { code: "bad_request", message: "picture requires exactly one of data_base64 or path" }
+        }
+        if item.kind > 255u64 {
+            fail AppError { code: "bad_request", message: "picture type must be 0..255" }
+        }
+        if !valid_picture_mime(item.mime_type) {
+            fail AppError { code: "bad_request", message: "picture mime_type must be image/*" }
+        }
+        let data: Vec<u8> = match item.data_base64 {
+            .Some(s) => {
+                try { std.enc.base64_decode_vec(s, .Standard)? } catch {
+                    std.Malformed { .. } => fail AppError { code: "bad_request", message: "invalid picture data_base64" },
+                }
+            },
+            .None => match item.path {
+                .Some(path) => std.sys.Fs.read(path)?,
+                .None => [],
+            },
+        }
+        if data.len() == 0u64 {
+            fail AppError { code: "bad_request", message: "picture data is empty" }
+        }
+        out.push(Picture {
+            kind: item.kind,
+            mime_type: item.mime_type.clone(),
+            description: item.description.clone(),
+            data,
+            width: 0u64,
+            height: 0u64,
+            depth: 0u64,
+            colors: 0u64,
+        })
+    }
+    out
+}
+
+/// Applies a complete patch, including resolved pictures when supplied.
+pub fn apply_patch(move c: Canonical, move p: Patch, move pictures: Option<Vec<Picture>>) -> Canonical fails { AppError } {
+    let next: Canonical = apply_scalar_patch(move c, move p)?
+    match pictures {
+        .Some(v) => {
+            next.pictures = v
+            next
+        },
+        .None => next,
+    }
+}

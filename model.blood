@@ -1,0 +1,208 @@
+namespace bloodtag
+
+/// One embedded picture in a tag.
+pub struct Picture {
+    pub kind: u64,
+    pub mime_type: str,
+    pub description: str,
+    pub data: Vec<u8>,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub depth: u64 = 0,
+    pub colors: u64 = 0,
+}
+
+/// Canonical metadata shared by MP3 and FLAC.
+pub struct Canonical {
+    pub title: Option<str>,
+    pub artist: Option<str>,
+    pub album: Option<str>,
+    pub album_artist: Option<str>,
+    pub composer: Option<str>,
+    pub comment: Option<str>,
+    pub genre: Option<str>,
+    pub track_number: Option<u64>,
+    pub track_total: Option<u64>,
+    pub disc_number: Option<u64>,
+    pub disc_total: Option<u64>,
+    pub date: Option<str>,
+    pub year: Option<str>,
+    pub lyrics: Option<str>,
+    pub pictures: Vec<Picture>,
+}
+
+impl std.Default for Canonical {
+    fn default() -> Self {
+        Canonical {
+            title: .None,
+            artist: .None,
+            album: .None,
+            album_artist: .None,
+            composer: .None,
+            comment: .None,
+            genre: .None,
+            track_number: .None,
+            track_total: .None,
+            disc_number: .None,
+            disc_total: .None,
+            date: .None,
+            year: .None,
+            lyrics: .None,
+            pictures: [],
+        }
+    }
+}
+
+/// A picture supplied by a JSON patch. Exactly one of `data_base64` or `path` is required.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct PictureIn {
+    @std.Json(rename: "type") pub kind: u64 = 3,
+    pub mime_type: str,
+    pub description: str = "",
+    pub data_base64: Option<str> = .None,
+    pub path: Option<str> = .None,
+}
+
+/// A JSON patch. Omitted fields stay unchanged; `clear` names fields to remove.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Patch {
+    pub title: Option<str> = .None,
+    pub artist: Option<str> = .None,
+    pub album: Option<str> = .None,
+    pub album_artist: Option<str> = .None,
+    pub composer: Option<str> = .None,
+    pub comment: Option<str> = .None,
+    pub genre: Option<str> = .None,
+    pub track_number: Option<u64> = .None,
+    pub track_total: Option<u64> = .None,
+    pub disc_number: Option<u64> = .None,
+    pub disc_total: Option<u64> = .None,
+    pub date: Option<str> = .None,
+    pub year: Option<str> = .None,
+    pub lyrics: Option<str> = .None,
+    pub pictures: Option<Vec<PictureIn>> = .None,
+    pub clear: Option<Vec<str>> = .None,
+}
+
+/// One operation in a batch manifest.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct BatchItem {
+    pub file: str,
+    pub patch: Patch,
+}
+
+/// A batch manifest: `{ "operations": [ { "file": "...", "patch": { ... } } ] }`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct BatchManifest {
+    pub operations: Vec<BatchItem>,
+    pub dry_run: Option<bool> = .None,
+    pub force: Option<bool> = .None,
+    pub no_backup: Option<bool> = .None,
+}
+
+/// Scalar canonical fields for JSON responses (pictures are reported separately).
+@derive(std.Json)
+pub struct FieldsOut {
+    pub title: Option<str> = .None,
+    pub artist: Option<str> = .None,
+    pub album: Option<str> = .None,
+    pub album_artist: Option<str> = .None,
+    pub composer: Option<str> = .None,
+    pub comment: Option<str> = .None,
+    pub genre: Option<str> = .None,
+    pub track_number: Option<u64> = .None,
+    pub track_total: Option<u64> = .None,
+    pub disc_number: Option<u64> = .None,
+    pub disc_total: Option<u64> = .None,
+    pub date: Option<str> = .None,
+    pub year: Option<str> = .None,
+    pub lyrics: Option<str> = .None,
+}
+
+/// Picture metadata for JSON responses. Picture bytes are never emitted.
+@derive(std.Json)
+pub struct PictureOut {
+    pub kind: u64,
+    pub mime_type: str,
+    pub description: str,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub depth: u64 = 0,
+    pub colors: u64 = 0,
+}
+
+/// One raw metadata item summary (frame id, Vorbis field name, or FLAC block kind).
+@derive(std.Json)
+pub struct RawItem {
+    pub id: str,
+    pub size: u64,
+}
+
+/// Successful command response envelope.
+@derive(std.Json)
+pub struct TagOk {
+    pub ok: bool,
+    pub command: str,
+    pub file: str,
+    pub format: str,
+    pub version: Option<str> = .None,
+    pub id3v1: Option<bool> = .None,
+    pub fields: FieldsOut,
+    pub pictures: Vec<PictureOut>,
+    pub raw: Vec<RawItem>,
+    pub unsupported: Vec<str>,
+    pub warnings: Vec<str>,
+    pub backup: Option<str> = .None,
+    pub dry_run: bool = false,
+}
+
+/// Batch response: one TagOk per operation.
+@derive(std.Json)
+pub struct BatchOk {
+    pub ok: bool,
+    pub command: str,
+    pub results: Vec<TagOk>,
+    pub dry_run: bool = false,
+}
+
+/// JSON error body.
+@derive(std.Json)
+pub struct ErrorBody {
+    pub code: str,
+    pub message: str,
+}
+
+/// Error response envelope.
+@derive(std.Json)
+pub struct ErrOut {
+    pub ok: bool,
+    pub command: str,
+    pub file: Option<str> = .None,
+    pub error: ErrorBody,
+}
+
+/// Stable application failure with an agent-readable code.
+pub struct AppError {
+    pub code: str,
+    pub message: str,
+}
+
+pub fn fail_bad(move msg: str) fails { AppError } {
+    fail AppError { code: "bad_request", message: msg }
+}
+
+pub fn fail_unsupported(move msg: str) fails { AppError } {
+    fail AppError { code: "unsupported", message: msg }
+}
+
+pub fn fail_verify(move msg: str) fails { AppError } {
+    fail AppError { code: "verify_failed", message: msg }
+}
+
+pub fn fail_io(move msg: str) fails { AppError } {
+    fail AppError { code: "io_error", message: msg }
+}
