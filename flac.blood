@@ -37,7 +37,7 @@ fn ascii_upper(s: str) -> str {
 }
 
 fn is_vorbis_canonical_key(key: str) -> bool {
-    key == "TITLE" || key == "ARTIST" || key == "ALBUM" || key == "ALBUMARTIST" || key == "COMPOSER" || key == "COMMENT" || key == "GENRE" || key == "TRACKNUMBER" || key == "TRACKTOTAL" || key == "DISCNUMBER" || key == "DISCTOTAL" || key == "DATE" || key == "YEAR" || key == "LYRICS" || key == "UNSYNCEDLYRICS" || key == "LYRIC"
+    key == "TITLE" || key == "ARTIST" || key == "ALBUM" || key == "ALBUMARTIST" || key == "ALBUM ARTIST" || key == "ALBUM_ARTIST" || key == "COMPOSER" || key == "COMMENT" || key == "GENRE" || key == "TRACKNUMBER" || key == "TRACKTOTAL" || key == "TOTALTRACKS" || key == "DISCNUMBER" || key == "DISCTOTAL" || key == "TOTALDISCS" || key == "DATE" || key == "YEAR" || key == "LYRICS" || key == "UNSYNCEDLYRICS" || key == "LYRIC"
 }
 
 fn is_vorbis_canonical(name: str) -> bool {
@@ -194,7 +194,7 @@ fn set_v(mut c: Canonical, name: str, move value: str) {
     if key == "TITLE" { c.title = .Some(value) }
     else if key == "ARTIST" { c.artist = .Some(value) }
     else if key == "ALBUM" { c.album = .Some(value) }
-    else if key == "ALBUMARTIST" { c.album_artist = .Some(value) }
+    else if key == "ALBUMARTIST" || key == "ALBUM ARTIST" || key == "ALBUM_ARTIST" { c.album_artist = .Some(value) }
     else if key == "COMPOSER" { c.composer = .Some(value) }
     else if key == "COMMENT" { c.comment = .Some(value) }
     else if key == "GENRE" { c.genre = .Some(value) }
@@ -215,13 +215,13 @@ pub fn canonical_from_flac(doc: FlacDoc) -> Canonical {
             let  (n, t) = parse_pair(value)
             c.track_number = n
             if t.is_some() { c.track_total = t }
-        } else if key == "TRACKTOTAL" {
+        } else if key == "TRACKTOTAL" || key == "TOTALTRACKS" {
             c.track_total = try { .Some(std.num.parse_u64(value)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
         } else if key == "DISCNUMBER" {
             let  (n, t) = parse_pair(value)
             c.disc_number = n
             if t.is_some() { c.disc_total = t }
-        } else if key == "DISCTOTAL" {
+        } else if key == "DISCTOTAL" || key == "TOTALDISCS" {
             c.disc_total = try { .Some(std.num.parse_u64(value)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
         } else if is_vorbis_canonical_key(key) {
             set_v(mut c, key, move value)

@@ -309,6 +309,7 @@ fn bpm_camelot_prefix_len(s: str) -> u64 {
     while i < s.len {
         match digit_byte_value(s.byte(i)) {
             .Some(v) => {
+                if digits >= 3u64 { return 0u64 }
                 bpm = bpm * 10u64 + v
                 digits += 1u64
                 i += 1u64
@@ -754,6 +755,7 @@ fn parse_dg_duration(s: str) -> Option<u64> {
             std.Malformed { .. } => return .None,
             std.Overflow { .. } => return .None,
         }
+        if total > (std.u64.MAX - n) / 60u64 { return .None }
         total = total * 60u64 + n
     }
     .Some(total)
@@ -771,12 +773,22 @@ fn char_digit(ch: u32) -> Option<u64> {
     }
 }
 
+fn append_u64_digit(v: u64, d: u64) -> Option<u64> {
+    if v > (std.u64.MAX - d) / 10u64 { return .None }
+    .Some(v * 10u64 + d)
+}
+
 fn numeric_position(s: str) -> Option<u64> {
     if s.len == 0u64 { return .None }
     let v: u64 = 0u64
     for ch in s.chars() {
         match char_digit(ch) {
-            .Some(d) => v = v * 10u64 + d,
+            .Some(d) => {
+                match append_u64_digit(v, d) {
+                    .Some(next) => v = next,
+                    .None => return .None,
+                }
+            },
             .None => return .None,
         }
     }
@@ -789,8 +801,13 @@ fn first_number(s: str) -> Option<u64> {
     for ch in s.chars() {
         match char_digit(ch) {
             .Some(d) => {
-                v = v * 10u64 + d
-                in_num = true
+                match append_u64_digit(v, d) {
+                    .Some(next) => {
+                        v = next
+                        in_num = true
+                    },
+                    .None => return .None,
+                }
             },
             .None => {
                 if in_num { return .Some(v) }

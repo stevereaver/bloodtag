@@ -37,26 +37,29 @@ fn mp3_fixture() -> Vec<u8> {
     out
 }
 
-fn test_vorbis_body() -> Vec<u8> {
+fn test_vorbis_body_entries(entries: Vec<str>) -> Vec<u8> {
     let w: std.bytes.Writer = std.bytes.Writer.new()
     let vendor: Vec<u8> = std.bytes.of_str("test")
     push_le32(mut w, vendor.len())
     w.push_bytes(vendor)
-    push_le32(mut w, 3u64)
-    let e1: Vec<u8> = std.bytes.of_str("title=Song")
-    push_le32(mut w, e1.len())
-    w.push_bytes(e1)
-    let e2: Vec<u8> = std.bytes.of_str("artist=Someone")
-    push_le32(mut w, e2.len())
-    w.push_bytes(e2)
-    let e3: Vec<u8> = std.bytes.of_str("tracknumber=2/9")
-    push_le32(mut w, e3.len())
-    w.push_bytes(e3)
+    push_le32(mut w, entries.len())
+    for i in 0..entries.len() {
+        let e: Vec<u8> = std.bytes.of_str(entries[i].clone())
+        push_le32(mut w, e.len())
+        w.push_bytes(e)
+    }
     w.into_vec()
 }
 
-fn flac_fixture() -> Vec<u8> {
-    let vb: Vec<u8> = test_vorbis_body()
+fn test_vorbis_body() -> Vec<u8> {
+    let entries: Vec<str> = []
+    entries.push("title=Song")
+    entries.push("artist=Someone")
+    entries.push("tracknumber=2/9")
+    test_vorbis_body_entries(entries)
+}
+
+fn flac_fixture_with_vorbis(vb: Vec<u8>) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push_bytes(b"fLaC")
     out.push(0u8)
@@ -72,6 +75,10 @@ fn flac_fixture() -> Vec<u8> {
     out.push_bytes(vb)
     out.push_bytes(b"FLAC-AUDIO")
     out
+}
+
+fn flac_fixture() -> Vec<u8> {
+    flac_fixture_with_vorbis(test_vorbis_body())
 }
 
 test "mp3 fixture sanity" {
@@ -128,6 +135,84 @@ test "flac roundtrip preserves audio and updates fields" {
     assert c3.title == .Some("Song")
     assert c3.artist == .Some("Someone")
     assert doc3.audio == b"FLAC-AUDIO"
+}
+
+test "flac vorbis aliases map canonical and normalize on roundtrip" {
+    let entries: Vec<str> = []
+    entries.push("ALBUM ARTIST=Alias Artist")
+    entries.push("ALBUM_ARTIST=Alias Artist")
+    entries.push("TOTALTRACKS=11")
+    entries.push("TOTALDISCS=2")
+    let doc: FlacDoc = parse_flac(flac_fixture_with_vorbis(test_vorbis_body_entries(entries)))?
+    assert doc.unsupported.len() == 0u64
+    let c: Canonical = canonical_from_flac(doc)
+    assert c.album_artist == .Some("Alias Artist")
+    assert c.track_total == .Some(11u64)
+    assert c.disc_total == .Some(2u64)
+    let doc2: FlacDoc = apply_patch_flac(doc, c)?
+    let doc3: FlacDoc = parse_flac(serialize_flac(doc2))?
+    assert doc3.unsupported.len() == 0u64
+    assert doc3.fields.len() == 3u64
+    let album_artists: u64 = 0u64
+    let track_totals: u64 = 0u64
+    let disc_totals: u64 = 0u64
+    for i in 0..doc3.fields.len() {
+        let key: str = ascii_upper(doc3.fields[i].name.clone())
+        assert key != "ALBUM ARTIST"
+        assert key != "ALBUM_ARTIST"
+        assert key != "TOTALTRACKS"
+        assert key != "TOTALDISCS"
+        if key == "ALBUMARTIST" { album_artists += 1u64 }
+        if key == "TRACKTOTAL" { track_totals += 1u64 }
+        if key == "DISCTOTAL" { disc_totals += 1u64 }
+    }
+    assert album_artists == 1u64
+    assert track_totals == 1u64
+    assert disc_totals == 1u64
+    let c3: Canonical = canonical_from_flac(doc3)
+    assert c3.album_artist == .Some("Alias Artist")
+    assert c3.track_total == .Some(11u64)
+    assert c3.disc_total == .Some(2u64)
+}
+
+test "metadata-only reads preserve inspect output" {
+    provide { std.sys.MemFs } {
+        let mp3: Vec<u8> = mp3_fixture()
+        for _ in 0..5000u64 { mp3.push(0u8) }
+        let v1: Vec<u8> = []
+        v1.push(84u8)
+        v1.push(65u8)
+        v1.push(71u8)
+        while v1.len() < 128u64 { v1.push(0u8) }
+        mp3.push_bytes(v1)
+        std.sys.Fs.write("/large.mp3", mp3)?
+        let mp3_partial: Vec<u8> = fs_read_tag_metadata("/large.mp3")?
+        let mp3_full: Vec<u8> = std.sys.Fs.read("/large.mp3")?
+        assert mp3_partial.len() < mp3_full.len()
+        let mpi: TagOk = inspect_bytes("/large.mp3", mp3_partial, "get")?
+        let mpf: TagOk = inspect_bytes("/large.mp3", mp3_full, "get")?
+        assert mpi.version == mpf.version
+        assert mpi.id3v1 == mpf.id3v1
+        assert mpi.fields.title == mpf.fields.title
+        assert mpi.fields.artist == mpf.fields.artist
+        assert mpi.fields.track_number == mpf.fields.track_number
+        assert mpi.raw.len() == mpf.raw.len()
+        assert mpi.unsupported.len() == mpf.unsupported.len()
+
+        let flac: Vec<u8> = flac_fixture()
+        for _ in 0..5000u64 { flac.push(0u8) }
+        std.sys.Fs.write("/large.flac", flac)?
+        let flac_partial: Vec<u8> = fs_read_tag_metadata("/large.flac")?
+        let flac_full: Vec<u8> = std.sys.Fs.read("/large.flac")?
+        assert flac_partial.len() < flac_full.len()
+        let fpi: TagOk = inspect_bytes("/large.flac", flac_partial, "get")?
+        let fpf: TagOk = inspect_bytes("/large.flac", flac_full, "get")?
+        assert fpi.fields.title == fpf.fields.title
+        assert fpi.fields.artist == fpf.fields.artist
+        assert fpi.fields.track_number == fpf.fields.track_number
+        assert fpi.raw.len() == fpf.raw.len()
+        assert fpi.unsupported.len() == fpf.unsupported.len()
+    }
 }
 
 test "parse_pair splits number/total" {
@@ -523,6 +608,20 @@ test "discogs_clean_title strips DJ BPM Camelot prefixes" {
     assert discogs_clean_title("60 1A Lowered") == "Lowered"
     assert discogs_clean_title("220 12b Upper") == "Upper"
     assert discogs_clean_title("59 1A Not A BPM Prefix") == "59 1A Not A BPM Prefix"
+}
+
+test "numeric parsers reject long digit runs without overflowing" {
+    let long_digits: str = "123456789012345678901234567890 - Song"
+    assert bpm_camelot_prefix_len(long_digits) == 0u64
+    assert position_prefix_len(long_digits) == 0u64
+    assert camelot_key_len_at(long_digits, 0u64) == 0u64
+    assert numeric_position("123456789012345678901234567890") == .None
+    assert first_number(long_digits) == .None
+    assert discogs_id_in_url("https://www.discogs.com/release/123456789012345678901234567890") == .None
+    assert numeric_position("123") == .Some(123u64)
+    assert first_number("cd 123abc") == .Some(123u64)
+    assert discogs_id_in_url("https://www.discogs.com/release/12345") == .Some(12345u64)
+    assert parse_dg_duration("18446744073709551615:00") == .None
 }
 
 test "discogs_clean_title strips rip positions extensions and junk tags" {
@@ -1288,6 +1387,33 @@ test "aid_select_json prefers a non-compilation releasegroup" {
             assert !p.album_is_compilation
             assert p.date == "1994"
             assert p.mb_release_id == "mbs"
+        },
+        .None => assert false,
+    }
+}
+
+test "aid_select_json chooses earliest dated release in releasegroup" {
+    let body: str = "{\"status\":\"ok\",\"results\":[{\"score\":0.94,\"recordings\":[{\"id\":\"r1\",\"title\":\"Go To Hell\",\"artists\":[{\"name\":\"Alice Cooper\"}],\"releasegroups\":[{\"id\":\"rg\",\"title\":\"Alice Cooper Goes to Hell\",\"type\":\"Album\",\"secondarytypes\":[],\"releases\":[{\"id\":\"mb-reissue\",\"title\":\"Alice Cooper Goes to Hell\",\"date\":\"2018-05-01\"},{\"id\":\"mb-original\",\"title\":\"Alice Cooper Goes to Hell\",\"date\":\"1976\"},{\"id\":\"mb-undated\",\"title\":\"Alice Cooper Goes to Hell\"}]}]}]}]}"
+    let (pick, best): (Option<AidPick>, f64) = aid_select_json(body, 0.8, 240.0)
+    assert best == 0.94
+    match pick {
+        .Some(p) => {
+            assert p.date == "1976"
+            assert p.mb_release_id == "mb-original"
+        },
+        .None => assert false,
+    }
+}
+
+test "aid_select_json chooses earliest dated recording release fallback" {
+    let body: str = "{\"status\":\"ok\",\"results\":[{\"score\":0.94,\"recordings\":[{\"id\":\"r1\",\"title\":\"Song\",\"artists\":[{\"name\":\"Artist\"}],\"releases\":[{\"id\":\"mb-reissue\",\"title\":\"Reissue\",\"date\":\"2018\"},{\"id\":\"mb-original\",\"title\":\"Original\",\"date\":\"1976-06-25\"}]}]}]}"
+    let (pick, best): (Option<AidPick>, f64) = aid_select_json(body, 0.8, 240.0)
+    assert best == 0.94
+    match pick {
+        .Some(p) => {
+            assert p.album == "Original"
+            assert p.date == "1976-06-25"
+            assert p.mb_release_id == "mb-original"
         },
         .None => assert false,
     }

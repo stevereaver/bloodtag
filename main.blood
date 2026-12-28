@@ -43,6 +43,132 @@ fn fs_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { AppError } {
     v
 }
 
+fn fs_open_read(path: str) -> std.os.Fd needs { std.sys.Fs } fails { AppError } {
+    try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => fail AppError { code: "io_error", message: "cannot read file" },
+    }
+}
+
+fn fs_fd_size(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { AppError } {
+    try { std.sys.Fs.size(fd)? } catch {
+        std.sys.IoError { .. } => fail AppError { code: "io_error", message: "cannot read file" },
+    }
+}
+
+fn fs_read_exact_range(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { AppError } {
+    if len == 0u64 { return [] }
+    try { std.sys.Fs.read_exact_at(fd, at, len)? } catch {
+        std.sys.IoError { .. } => fail AppError { code: "io_error", message: "cannot read file" },
+    }
+}
+
+fn combine_prefix_tail(prefix: Vec<u8>, tail: Vec<u8>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + tail.len())
+    out.push_bytes(prefix)
+    out.push_bytes(tail)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn read_id3v1_tail(fd: std.os.Fd, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { AppError } {
+    if size < 128u64 { return [] }
+    let tail: Vec<u8> = fs_read_exact_range(fd, size - 128u64, 128u64)?
+    if tail[0u64] == 84u8 && tail[1u64] == 65u8 && tail[2u64] == 71u8 { tail } else { [] }
+}
+
+fn read_flac_metadata(fd: std.os.Fd, size: u64, probe: Vec<u8>) -> Vec<u8> needs { std.sys.Fs } fails { AppError } {
+    if probe.len() < 4u64 || probe[0u64] != 102u8 || probe[1u64] != 76u8 || probe[2u64] != 97u8 || probe[3u64] != 67u8 {
+        return probe.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(probe[0u64..4u64].to_vec())
+    let pos: u64 = 4u64
+    let finished: bool = false
+    while pos + 4u64 <= size {
+        let head: Vec<u8> = fs_read_exact_range(fd, pos, 4u64)?
+        out.push_bytes(head)
+        let first: u64 = head[0u64].to_u64()
+        let last: bool = first >= 128u64
+        let blen: u64 = be24(head.view_of(), 1u64)
+        pos += 4u64
+        if blen > size - pos {
+            fail AppError { code: "malformed", message: "FLAC metadata block exceeds file" }
+        }
+        let body: Vec<u8> = fs_read_exact_range(fd, pos, blen)?
+        out.push_bytes(body)
+        pos += blen
+        if last {
+            finished = true
+            break
+        }
+    }
+    if !finished {
+        fail AppError { code: "malformed", message: "truncated FLAC metadata header" }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn read_mp3_metadata(fd: std.os.Fd, size: u64, probe: Vec<u8>) -> Vec<u8> needs { std.sys.Fs } fails { AppError } {
+    if size >= 128u64 && size - 128u64 < probe.len() {
+        let rest: Vec<u8> = fs_read_exact_range(fd, probe.len(), size - probe.len())?
+        return combine_prefix_tail(probe, rest)
+    }
+    let tail: Vec<u8> = read_id3v1_tail(fd, size)?
+    let start: Option<u64> = mp3_stream_start(probe.view_of())
+    match start {
+        .Some(at) => {
+            if at + 10u64 > probe.len() || probe[at] != 73u8 || probe[at + 1u64] != 68u8 || probe[at + 2u64] != 51u8 {
+                return combine_prefix_tail(probe, tail)
+            }
+            let flags: u64 = probe[at + 5u64].to_u64()
+            let major: u64 = probe[at + 3u64].to_u64()
+            let tag_size: u64 = synchsafe(probe.view_of(), at + 6u64)
+            let tag_end: u64 = at + 10u64 + tag_size
+            let audio_start: u64 = if major == 4u64 && flags & 16u64 != 0u64 { tag_end + 10u64 } else { tag_end }
+            if audio_start > size {
+                fail AppError { code: "malformed", message: "ID3v2 tag exceeds file" }
+            }
+            if tail.len() > 0u64 && audio_start > size - 128u64 {
+                fail AppError { code: "malformed", message: "ID3v2 tag exceeds file" }
+            }
+            let head: Vec<u8> = if audio_start <= probe.len() {
+                probe[0u64..audio_start].to_vec()
+            } else {
+                let rest: Vec<u8> = fs_read_exact_range(fd, probe.len(), audio_start - probe.len())?
+                combine_prefix_tail(probe, rest)
+            }
+            combine_prefix_tail(head, tail)
+        },
+        .None => combine_prefix_tail(probe, tail),
+    }
+}
+
+/// Reads only the metadata-bearing regions needed by get/validate: the FLAC
+/// metadata chain, or the MP3 leading probe/ID3v2 tag plus the ID3v1 tail.
+fn fs_read_tag_metadata(path: str) -> Vec<u8> needs { std.sys.Fs } fails { AppError } {
+    let fd = fs_open_read(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size: u64 = fs_fd_size(fd)?
+    if size > MAX_INPUT {
+        fail AppError { code: "too_large", message: "input file exceeds size limit" }
+    }
+    let probe_len: u64 = if size < 16u64 { size } else { 16u64 }
+    let probe: Vec<u8> = fs_read_exact_range(fd, 0u64, probe_len)?
+    let is_flac: bool = probe.len() >= 4u64 && probe[0u64] == 102u8 && probe[1u64] == 76u8 && probe[2u64] == 97u8 && probe[3u64] == 67u8
+    if !is_flac && mp3_stream_start(probe.view_of()).is_none() && probe.len() < size && probe.len() < 66560u64 {
+        let scan_len: u64 = if size < 66560u64 { size } else { 66560u64 }
+        if scan_len > probe.len() {
+            let more: Vec<u8> = fs_read_exact_range(fd, probe.len(), scan_len - probe.len())?
+            probe.push_bytes(more)
+        }
+    }
+    let format: str = detect_format(path, probe.view_of())?
+    if format == "flac" {
+        read_flac_metadata(fd, size, probe)?
+    } else {
+        read_mp3_metadata(fd, size, probe)?
+    }
+}
+
 fn path_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
@@ -225,7 +351,7 @@ fn inspect_bytes(file: str, move data: Vec<u8>, command: str) -> TagOk fails { A
 }
 
 fn cmd_inspect(file: str, command: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let data: Vec<u8> = try { fs_read(file)? } catch {
+    let data: Vec<u8> = try { fs_read_tag_metadata(file)? } catch {
         e => return emit_error(command, .Some(file.clone()), e.code.clone(), e.message.clone()),
     }
     let resp: TagOk = try { inspect_bytes(file.clone(), data, command.clone())? } catch {
