@@ -18,7 +18,8 @@ operations, and manifest-level `discogs`/`acoustid`/`recognizer` blocks supply
 tokens, rate intervals, optional Discogs genre/style/year search filters,
 AcoustID settings, and the secondary recognizer command
 for items with `"discogs": true` / `"acoustid": true` (plus optional per-item
-`discogs_release_id` pins and `recognizer` enable/disable overrides).
+`discogs_release_id` pins, `recognizer` enable/disable overrides, and
+optional `sibling_hints` defaults/overrides).
 
 # Behavior
 

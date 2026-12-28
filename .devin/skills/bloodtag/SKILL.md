@@ -27,8 +27,8 @@ bloodtag set FILE [--dry-run] [--force] [--no-backup]
 bloodtag batch MANIFEST [--dry-run equivalent via manifest flags]
 bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
                      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]
-                     [--recognizer-cmd CMD] [--discogs-genre GENRE]
-                     [--discogs-style STYLE] [--discogs-year YEAR]
+                     [--recognizer-cmd CMD] [--sibling-hints]
+                     [--discogs-genre GENRE] [--discogs-style STYLE] [--discogs-year YEAR]
                      [--dry-run] [--force] [--no-backup]
 ```
 
@@ -73,9 +73,11 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
     { "file": "a.mp3", "patch": { "title": "A" } },
     { "file": "b.flac", "patch": {}, "discogs": true,
       "discogs_release_id": 12345, "acoustid": true, "recognizer": true,
-      "discogs_genre": "House", "discogs_style": "Deep House", "discogs_year": "1994" }
+      "sibling_hints": true, "discogs_genre": "House",
+      "discogs_style": "Deep House", "discogs_year": "1994" }
   ],
   "dry_run": false, "force": false, "no_backup": false,
+  "sibling_hints": false,
   "discogs": { "token": "...", "interval_ms": 1100,
                "genre": "Electronic", "style": "Techno", "year": "1992" },
   "acoustid": { "api_key": "...", "fpcalc": "fpcalc", "min_score": 0.8 },
@@ -86,7 +88,10 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
 - `"discogs": true` on an item runs a Discogs lookup during validation; fields it
   fills that are empty are applied *before* the explicit `patch` (patch wins).
 - `"discogs_release_id"` pins the lookup to one release (skips search);
-  `"acoustid": true` runs the AcoustID preflight for that item.
+  `"acoustid": true` runs the AcoustID preflight for that item. Top-level or
+  per-item `"sibling_hints": true` opts into cautious same-directory sibling
+  artist inference for artistless Discogs items (off by default; per-item
+  values override the top-level default).
 - `discogs.token` falls back to the `DISCOGS_TOKEN` env var; `interval_ms`
   defaults to 1100. Optional `discogs.genre`/`style`/`year` are crate-level
   search filters applied to every Discogs search pass; per-item `discogs_genre`,
@@ -100,6 +105,7 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
 
 `bloodtag discogs FILE` (and `"discogs": true` batch items) look up the release
 on Discogs and fill empty canonical fields. Placeholder values count as empty:
+artist `"Unknown"`/`"Unknown Artist"`/`"Unknown Artists"` (case-insensitive),
 genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), genre/album values
 containing URL/domain spam (`www.`, `http://`, `https://`, or common TLDs such
 as `.com`/`.net`/`.org`), zero date/year `"0"`/`"0000"`, generic CD-rip titles
@@ -144,6 +150,17 @@ such as `Track 08` or `audiotrack 17`, and any title still ending in `.mp3` or
   with no artist and no real AcoustID title, confidence is capped low so the
   match cannot auto-write. With a real AcoustID title, use that title for the
   tracklist match and backfill instead of the placeholder.
+- **Sibling hints:** `--sibling-hints` / batch `"sibling_hints": true` is off
+  by default. When a file still has no artist after tags/patch and stronger
+  AcoustID/recognizer evidence, bloodtag derives the normalized base title
+  from the real title tag or filename, scans only sibling `.mp3`/`.flac`
+  filenames with the same base title, and reads tags only from those matches.
+  It excludes short/generic titles, requires normalized artist consensus
+  across tagged matches, and requires agreement with any explicit `Artist - Title`
+  prefix in the target filename (the cover-song guard). The unanimous artist
+  and filename title+mix only seed normal Discogs verification/scoring; they
+  are not blindly copied. Responses carry a non-fatal `sibling_hint:` warning
+  naming the source sibling, or a conflict warning when inference is aborted.
 - **Release pinning:** `--release-id ID` / `"discogs_release_id"` fetches
   `/releases/{id}` directly — use it to pick a lower-ranked `candidates` entry.
 - **Confidence guard:** unless `--dry-run`/`--force`, `track: null` (with a
@@ -271,6 +288,7 @@ self-contained executable/wrapper there; use batch `args` for an interpreter.
 ## Repo layout
 
 `main.blood` CLI/batch pipeline · `discogs.blood` Discogs client + scoring ·
+`siblings.blood` filename-first sibling hint inference ·
 `acoustid.blood` fpcalc/AcoustID ranking/conflict detection/MusicBrainz preflight ·
 `recognizer.blood` external recognizer process hook ·
 `model.blood` types, `mp3.blood` ID3v2.2/v2.3/v2.4 parser/upgrader, `flac.blood` parser, `tags.blood` patch

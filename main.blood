@@ -772,6 +772,7 @@ priv fn cmd_discogs(
     fpcalc: Option<str>,
     min_score: f64,
     recognizer_cmd: Option<str>,
+    sibling_hints: bool,
     dg_genre: str,
     dg_style: str,
     dg_year: str,
@@ -814,8 +815,27 @@ priv fn cmd_discogs(
         },
         .None => (),
     }
+    let sibling_artist: str = ""
+    let sibling_title: str = ""
+    if sibling_hints && sibling_hint_needed(canon.clone(), aid.clone(), recognizer.clone()) {
+        let sib: SiblingHintOutcome = infer_sibling_hint(file.clone(), canon.clone())
+        for si in 0..sib.warnings.len() {
+            push_unique_warning(mut extra_warnings, sib.warnings[si].clone())
+        }
+        match sib.hint {
+            .Some(h) => {
+                sibling_artist = h.artist.clone()
+                sibling_title = h.title.clone()
+            },
+            .None => (),
+        }
+    }
     let gate: RateGate = rate_gate_new(interval_ms)
-    let opts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id, aid, recognizer, genre: dg_genre.clone(), style: dg_style.clone(), year: dg_year.clone() }
+    let title_known0: str = opt_str(canon.title)
+    if (title_known0.len == 0u64 || generic_track_title(title_known0)) && sibling_title.len > 0u64 {
+        title_known0 = sibling_title.clone()
+    }
+    let opts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id, aid, recognizer, genre: dg_genre.clone(), style: dg_style.clone(), year: dg_year.clone(), sibling_artist, sibling_title }
     let lookup: DgLookup = try { dg_lookup(mut gate, token, canon.clone(), opts)? } catch {
         e => return emit_error("discogs", .Some(file.clone()), e.code.clone(), e.message.clone()),
     }
@@ -823,7 +843,7 @@ priv fn cmd_discogs(
     for i in 0..extra_warnings.len() {
         push_unique_warning(mut notes, extra_warnings[i].clone())
     }
-    let title_known: str = opt_str(canon.title)
+    let title_known: str = title_known0.clone()
     let is_unsafe: bool = !dry_run && !force && discogs_unsafe(lookup, title_known)
     if is_unsafe {
         return emit_error("discogs", .Some(file.clone()), "unsafe", unsafe_message(lookup, title_known))
@@ -965,6 +985,25 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
                     },
                 }
             }
+            let sibling_artist: str = ""
+            let sibling_title: str = ""
+            let item_sibling_hints: bool = match m.operations[i].sibling_hints {
+                .Some(v) => v,
+                .None => m.sibling_hints == .Some(true),
+            }
+            if item_sibling_hints && sibling_hint_needed(seed.clone(), aid.clone(), recognizer.clone()) {
+                let sib: SiblingHintOutcome = infer_sibling_hint(item_file.clone(), seed.clone())
+                for si in 0..sib.warnings.len() {
+                    push_unique_warning(mut item_notes, sib.warnings[si].clone())
+                }
+                match sib.hint {
+                    .Some(h) => {
+                        sibling_artist = h.artist.clone()
+                        sibling_title = h.title.clone()
+                    },
+                    .None => (),
+                }
+            }
             let item_genre: str = match m.operations[i].discogs_genre.clone() {
                 .Some(v) => v,
                 .None => dg_genre.clone(),
@@ -977,11 +1016,15 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
                 .Some(v) => v,
                 .None => dg_year.clone(),
             }
-            let lopts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id: m.operations[i].discogs_release_id, aid, recognizer, genre: item_genre, style: item_style, year: item_year }
+            let title_known0: str = opt_str(seed.title)
+            if (title_known0.len == 0u64 || generic_track_title(title_known0)) && sibling_title.len > 0u64 {
+                title_known0 = sibling_title.clone()
+            }
+            let lopts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id: m.operations[i].discogs_release_id, aid, recognizer, genre: item_genre, style: item_style, year: item_year, sibling_artist, sibling_title }
             let lookup: DgLookup = try { dg_lookup(mut gate, token, seed.clone(), lopts)? } catch {
                 e => return emit_error("batch", .Some(item_file.clone()), e.code.clone(), e.message.clone()),
             }
-            let title_known: str = opt_str(seed.title)
+            let title_known: str = title_known0.clone()
             if !dry && !force && discogs_unsafe(lookup, title_known) {
                 return emit_error("batch", .Some(item_file.clone()), "unsafe", unsafe_message(lookup, title_known))
             }
@@ -1073,11 +1116,12 @@ fn usage_text() -> str {
     s.push("\n  batch MANIFEST                                 apply manifest operations")
     s.push("\n  discogs FILE [--token T] [--interval-ms N] [--release-id ID]")
     s.push("\n      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]")
-    s.push("\n      [--recognizer-cmd CMD] [--discogs-genre GENRE] [--discogs-style STYLE] [--discogs-year YEAR]")
-    s.push("\n      [--dry-run] [--force] [--no-backup]")
+    s.push("\n      [--recognizer-cmd CMD] [--sibling-hints] [--discogs-genre GENRE]")
+    s.push("\n      [--discogs-style STYLE] [--discogs-year YEAR] [--dry-run] [--force] [--no-backup]")
     s.push("\n      look up the release on Discogs and fill empty fields (token: --token, discogs.token, or DISCOGS_TOKEN)")
     s.push("\n      --release-id pins a Discogs release; --acoustid runs an fpcalc/AcoustID preflight")
     s.push("\n      --recognizer-cmd runs CMD FILE as a secondary recognizer fallback")
+    s.push("\n      --sibling-hints cautiously seeds missing artist/title evidence from matching tagged siblings")
     s.push("\n      --discogs-genre/style/year narrow every Discogs search pass")
     s.push("\n")
     s
@@ -1171,6 +1215,7 @@ pub fn main() -> u8 {
             let fpcalc: Option<str> = .None
             let min_score: f64 = AID_DEFAULT_MIN_SCORE
             let recognizer_cmd: Option<str> = .None
+            let sibling_hints: bool = false
             let dg_genre: str = ""
             let dg_style: str = ""
             let dg_year: str = ""
@@ -1188,6 +1233,9 @@ pub fn main() -> u8 {
                     i += 1u64
                 } else if a == "--acoustid" {
                     acoustid = true
+                    i += 1u64
+                } else if a == "--sibling-hints" {
+                    sibling_hints = true
                     i += 1u64
                 } else if a == "--token" {
                     if i + 1u64 >= args.len() {
@@ -1279,7 +1327,7 @@ pub fn main() -> u8 {
                 .Some(f) => f,
                 .None => return usage(),
             }
-            return cmd_discogs(file, token, interval_ms, dry, force, no_backup, release_id, acoustid, aid_key, fpcalc, min_score, recognizer_cmd, dg_genre, dg_style, dg_year)
+            return cmd_discogs(file, token, interval_ms, dry, force, no_backup, release_id, acoustid, aid_key, fpcalc, min_score, recognizer_cmd, sibling_hints, dg_genre, dg_style, dg_year)
         }
         emit_error(command, .None, "bad_request", "unknown command")
     }

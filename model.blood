@@ -160,6 +160,8 @@ pub struct BatchItem {
     /// Enables/disables the configured secondary recognizer fallback for this item.
     /// Omitted means enabled whenever the top-level recognizer command is configured.
     pub recognizer: Option<bool> = .None,
+    /// Optional per-item override for inferring a missing artist hint from tagged sibling files.
+    pub sibling_hints: Option<bool> = .None,
 }
 
 /// Discogs settings for a batch manifest.
@@ -208,6 +210,8 @@ pub struct BatchManifest {
     pub dry_run: Option<bool> = .None,
     pub force: Option<bool> = .None,
     pub no_backup: Option<bool> = .None,
+    /// Default sibling-artist hint inference for Discogs operations; items may override it.
+    pub sibling_hints: Option<bool> = .None,
     pub discogs: Option<DiscogsOpts> = .None,
     pub acoustid: Option<AcoustIdOpts> = .None,
     pub recognizer: Option<RecognizerOpts> = .None,

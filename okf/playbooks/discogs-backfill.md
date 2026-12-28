@@ -56,6 +56,14 @@ generate a personal access token) rather than guessing.
   overrides) append those non-empty filters to every
   `/database/search` fallback request, narrowing genre-specific crates and
   ambiguous titles. Empty/omitted filters preserve the old unfiltered search.
+- `--sibling-hints` / batch `sibling_hints` is an opt-in seed for artistless
+  files. It is filename-first for large folders: only same-directory `.mp3` /
+  `.flac` names sharing the normalized base title are opened for tags. Generic
+  or very short titles are skipped, all tagged matching siblings must agree on
+  a normalized artist, and an explicit artist prefix in the target filename
+  rejects disagreeing siblings as a cover-song guard. The result seeds normal
+  Discogs verification rather than being copied blindly, and is reported in a
+  non-fatal `sibling_hint:` warning.
 - `"discogs_release_id"` / `--release-id` pins a release and skips the
   search; use it after inspecting `candidates` in a dry run.
 - Unless `--dry-run`/`--force`, a `track: null` match (with a known title) or
@@ -113,7 +121,8 @@ generate a personal access token) rather than guessing.
 
 - **Empty fields only.** The lookup never overwrites existing values; in batch
   items the explicit `patch` is applied after the lookup fill, so the patch
-  wins on conflicts. Placeholders count as empty for backfill: genre
+  wins on conflicts. Placeholders count as empty for backfill: artist
+  `"Unknown"`/`"Unknown Artist"`/`"Unknown Artists"` (case-insensitive), genre
   `"Other"`/`"Unknown"`/`"None"` (case-insensitive), genre/album values with
   URL/domain spam (`www.`, `http://`, `https://`, or common TLDs such as
   `.com`/`.net`/`.org`), zero date/year `"0"`/`"0000"`, generic CD-rip titles
@@ -134,7 +143,9 @@ generate a personal access token) rather than guessing.
    candidate is better, re-run with `--release-id <id>`.
 3. For files with missing/ambiguous text tags, try `--acoustid` first (needs
    `fpcalc` and an AcoustID key), optionally with `--recognizer-cmd` as a
-   fallback for AcoustID misses or poisoned conflicting clusters.
+   fallback for AcoustID misses or poisoned conflicting clusters. For untagged
+   alternate mixes/vinyl sides beside tagged siblings, consider `--sibling-hints`
+   and inspect the emitted `sibling_hint:` warning before writing.
 4. For many files, build a batch manifest with `"discogs": true` per item and
    `discogs.token`/`interval_ms` (plus optional crate `genre`/`style`/`year`
    filters) at the top level; dry-run a sample first.

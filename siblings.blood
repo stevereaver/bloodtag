@@ -1,0 +1,260 @@
+namespace bloodtag
+
+/// Artist/title information derived only from an audio filename.
+pub struct SiblingNameInfo {
+    pub artist: str,
+    pub title: str,
+    pub base: str,
+    pub base_norm: str,
+}
+
+/// A safe artist hint inferred from tagged sibling files.
+pub struct SiblingHint {
+    pub artist: str,
+    pub title: str,
+    pub source_file: str,
+}
+
+pub struct SiblingHintOutcome {
+    pub hint: Option<SiblingHint>,
+    pub warnings: Vec<str>,
+}
+
+fn sibling_no_hint(move warnings: Vec<str>) -> SiblingHintOutcome {
+    SiblingHintOutcome { hint: .None, warnings }
+}
+
+fn path_last_sep(path: str) -> (u64, bool) {
+    let at: u64 = 0u64
+    let found: bool = false
+    for i in 0..path.len {
+        let b: u8 = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            at = i
+            found = true
+        }
+    }
+    (at, found)
+}
+
+fn path_file_name(path: str) -> str {
+    let (at, found): (u64, bool) = path_last_sep(path)
+    if !found || at + 1u64 >= path.len { return path.clone() }
+    path[at + 1u64..path.len].clone()
+}
+
+fn path_parent_dir(path: str) -> str {
+    let (at, found): (u64, bool) = path_last_sep(path)
+    if !found { return "." }
+    if at == 0u64 { return path[0u64..1u64].clone() }
+    // Preserve a Windows drive root (`C:\`) rather than producing the
+    // drive-relative `C:` when the file sits directly in that root.
+    if at == 2u64 && path.len >= 3u64 && path.byte(1u64) == 58u8 {
+        return path[0u64..3u64].clone()
+    }
+    path[0u64..at].clone()
+}
+
+fn join_sibling_path(parent: str, name: str) -> str {
+    if parent == "." { return name.clone() }
+    let out: str = parent.clone()
+    if !parent.ends_with("/") && !parent.ends_with("\\") {
+        if parent.contains("\\") && !parent.contains("/") { out.push("\\") } else { out.push("/") }
+    }
+    out.push(name)
+    out
+}
+
+fn audio_sibling_filename(name: str) -> bool {
+    let low: str = std.text.lower(std.text.trim(name))
+    low.ends_with(".mp3") || low.ends_with(".flac")
+}
+
+/// Splits a cleaned filename stem on the first explicit spaced ` Artist - Title `
+/// separator. Vinyl/track/BPM prefixes have already been stripped by
+/// [[discogs_clean_title]], so `A1 - Title` does not produce a bogus artist.
+fn split_filename_artist(cleaned: str) -> (str, str) {
+    let n: u64 = cleaned.len
+    if n > 3u64 {
+        for i in 0u64..n - 2u64 {
+            if cleaned.byte(i) == 32u8 && cleaned.byte(i + 1u64) == 45u8 && cleaned.byte(i + 2u64) == 32u8 {
+                let artist: str = std.text.trim(cleaned[0u64..i].clone())
+                let title: str = std.text.trim(cleaned[i + 3u64..n].clone())
+                if artist.len > 0u64 && title.len > 0u64 {
+                    return (artist, title)
+                }
+            }
+        }
+    }
+    ("", cleaned.clone())
+}
+
+/// Parses a sibling audio filename without touching the file contents.
+pub fn sibling_parse_filename(name: str) -> SiblingNameInfo {
+    let cleaned: str = discogs_clean_title(name)
+    let (artist, title): (str, str) = split_filename_artist(cleaned)
+    let base: str = discogs_base_title(title)
+    SiblingNameInfo {
+        artist,
+        title,
+        base_norm: norm_track(base),
+        base,
+    }
+}
+
+fn sibling_target_info(path: str, seed: Canonical) -> SiblingNameInfo {
+    let filename_info: SiblingNameInfo = sibling_parse_filename(path_file_name(path))
+    let title_full: str = filename_info.title.clone()
+    let tag_title: str = opt_str(seed.title)
+    if tag_title.len > 0u64 && !generic_track_title(tag_title) {
+        let clean_tag: str = discogs_clean_title(tag_title)
+        if clean_tag.len > 0u64 {
+            title_full = clean_tag
+        }
+    }
+    let base: str = discogs_base_title(title_full)
+    SiblingNameInfo {
+        artist: filename_info.artist,
+        title: title_full,
+        base_norm: norm_track(base),
+        base,
+    }
+}
+
+fn sibling_char_len(s: str) -> u64 {
+    let n: u64 = 0u64
+    for ch in s.chars() {
+        if ch != 32u32 && ch != 9u32 { n += 1u64 }
+    }
+    n
+}
+
+/// Generic or very short titles are too likely to be cover-song collisions.
+fn sibling_title_specific(base: str, base_norm: str) -> bool {
+    if sibling_char_len(base_norm) < 5u64 { return false }
+    if generic_track_title(base) { return false }
+    let n: str = norm_track(base)
+    n != "intro" && n != "outro" && n != "untitled"
+}
+
+fn sibling_artist_compatible(filename_artist: str, sibling_artist: str) -> bool {
+    let fa: str = norm_artist(filename_artist)
+    if fa.len == 0u64 { return true }
+    let sa: str = norm_artist(sibling_artist)
+    if sa.len == 0u64 { return false }
+    sa == fa || sa.contains(fa) || fa.contains(sa)
+}
+
+fn read_sibling_artist(path: str) -> str needs { std.sys.Fs } fails { AppError } {
+    let data: Vec<u8> = fs_read_tag_metadata(path)?
+    let info: TagOk = inspect_bytes(path, data, "get")?
+    std.text.trim(opt_str(info.fields.artist))
+}
+
+fn join_sibling_artists(names: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..names.len() {
+        if i > 0u64 { out.push(" vs ") }
+        out.push(names[i].clone())
+    }
+    out
+}
+
+/// Infers a missing artist from tagged sibling files whose filenames derive the
+/// same normalized base title. Directory entries are filtered by filename first;
+/// only matching `.mp3`/`.flac` candidates are opened for metadata inspection.
+pub fn infer_sibling_hint(path: str, seed: Canonical) -> SiblingHintOutcome needs { std.sys.Fs } {
+    let warnings: Vec<str> = []
+    let target: SiblingNameInfo = sibling_target_info(path, seed)
+    if !sibling_title_specific(target.base, target.base_norm) {
+        return sibling_no_hint(warnings)
+    }
+    let parent: str = path_parent_dir(path)
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(parent.clone())?
+    } catch {
+        _ => {
+            warnings.push("sibling_hint: cannot list parent directory; skipped")
+            return sibling_no_hint(warnings)
+        },
+    }
+    let target_name_low: str = std.text.lower(path_file_name(path))
+    let keys: Vec<str> = []
+    let artists: Vec<str> = []
+    let sources: Vec<str> = []
+    for ei in 0..entries.len() {
+        let e = entries[ei].clone()
+        if !(e.kind is std.sys.FileKind.File) && !(e.kind is std.sys.FileKind.Symlink) { continue }
+        if !audio_sibling_filename(e.name.clone()) { continue }
+        if std.text.lower(e.name.clone()) == target_name_low { continue }
+        let info: SiblingNameInfo = sibling_parse_filename(e.name.clone())
+        if info.base_norm != target.base_norm { continue }
+
+        // Cover-song guard: an explicit artist in the target filename wins over
+        // any disagreeing sibling tag, so covers in the same folder cannot lend
+        // the original artist to the target.
+        let cpath: str = join_sibling_path(parent.clone(), e.name.clone())
+        let tagged_artist: str = try {
+            read_sibling_artist(cpath.clone())?
+        } catch {
+            _ => "",
+        }
+        if tagged_artist.len == 0u64 || placeholder_artist_value(tagged_artist.clone()) { continue }
+        if !sibling_artist_compatible(target.artist.clone(), tagged_artist.clone()) { continue }
+        let key: str = norm_artist(tagged_artist.clone())
+        if key.len == 0u64 { continue }
+        if !keys.contains(key.clone()) {
+            keys.push(key)
+            artists.push(tagged_artist)
+            sources.push(e.name.clone())
+        }
+    }
+    if keys.len() == 0u64 {
+        return sibling_no_hint(warnings)
+    }
+    if keys.len() > 1u64 {
+        let msg: str = "sibling_hint: conflicting sibling artists ("
+        msg.push(join_sibling_artists(artists))
+        msg.push("); skipped")
+        warnings.push(msg)
+        return sibling_no_hint(warnings)
+    }
+    let hint: SiblingHint = SiblingHint {
+        artist: artists[0].clone(),
+        title: target.title.clone(),
+        source_file: sources[0].clone(),
+    }
+    let msg: str = "sibling_hint: inferred artist '"
+    msg.push(hint.artist.clone())
+    msg.push("' from '")
+    msg.push(hint.source_file.clone())
+    msg.push("'")
+    warnings.push(msg)
+    SiblingHintOutcome { hint: .Some(hint), warnings }
+}
+
+fn sibling_tagged_artist_present(value: Option<str>) -> bool {
+    match value {
+        .Some(v) => v.len > 0u64 && !placeholder_artist_value(v),
+        .None => false,
+    }
+}
+
+/// True when neither tags/patch nor stronger audio-recognition evidence already
+/// supplies an artist for the Discogs query.
+fn sibling_hint_needed(seed: Canonical, aid: Option<AidInfo>, recognizer: Option<RecognizerInfo>) -> bool {
+    if sibling_tagged_artist_present(seed.artist.clone()) || sibling_tagged_artist_present(seed.album_artist.clone()) { return false }
+    match aid {
+        .Some(a) => {
+            if a.artist.len > 0u64 && !placeholder_artist_value(a.artist.clone()) { return false }
+        },
+        .None => (),
+    }
+    match recognizer {
+        .Some(r) => {
+            if r.artist.len > 0u64 && !placeholder_artist_value(r.artist.clone()) { return false }
+        },
+        .None => (),
+    }
+    true
+}

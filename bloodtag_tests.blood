@@ -37,6 +37,27 @@ fn mp3_fixture() -> Vec<u8> {
     out
 }
 
+fn mp3_tag_fixture(title: str, artist: str) -> Vec<u8> {
+    let tag: Vec<u8> = []
+    if title.len > 0u64 { tag.push_bytes(frame("TIT2", title)) }
+    if artist.len > 0u64 { tag.push_bytes(frame("TPE1", artist)) }
+    let out: Vec<u8> = []
+    out.push_bytes(b"ID3")
+    out.push(4u8)
+    out.push(0u8)
+    out.push(0u8)
+    push_ss(mut out, tag.len())
+    out.push_bytes(tag)
+    out.push_bytes(b"\xff\xfb\x90\x64AUDIO-DATA")
+    out
+}
+
+fn untagged_mp3_fixture() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"\xff\xfb\x90\x64AUDIO-DATA")
+    out
+}
+
 fn test_vorbis_body_entries(entries: Vec<str>) -> Vec<u8> {
     let w: std.bytes.Writer = std.bytes.Writer.new()
     let vendor: Vec<u8> = std.bytes.of_str("test")
@@ -1020,8 +1041,10 @@ test "batch manifest decodes recognizer settings" {
 }
 
 test "batch manifest decodes discogs search filters" {
-    let body: str = "{\"operations\":[{\"file\":\"a.mp3\",\"patch\":{},\"discogs\":true,\"discogs_genre\":\"House\",\"discogs_style\":\"Deep House\",\"discogs_year\":\"1994\"}],\"discogs\":{\"token\":\"tok\",\"interval_ms\":1100,\"genre\":\"Electronic\",\"style\":\"Techno\",\"year\":\"1990-1995\"}}"
+    let body: str = "{\"operations\":[{\"file\":\"a.mp3\",\"patch\":{},\"discogs\":true,\"sibling_hints\":false,\"discogs_genre\":\"House\",\"discogs_style\":\"Deep House\",\"discogs_year\":\"1994\"}],\"sibling_hints\":true,\"discogs\":{\"token\":\"tok\",\"interval_ms\":1100,\"genre\":\"Electronic\",\"style\":\"Techno\",\"year\":\"1990-1995\"}}"
     let m: BatchManifest = std.json.decode<BatchManifest>(body)?
+    assert m.sibling_hints == .Some(true)
+    assert m.operations[0].sibling_hints == .Some(false)
     match m.discogs {
         .Some(d) => {
             assert d.genre == .Some("Electronic")
@@ -1730,4 +1753,165 @@ test "MP3 with leading zero bytes before ID3 is accepted" {
     assert doc.audio[29u64] == 255u8
     let c: Canonical = canonical_from_mp3(doc)?
     assert c.title == .Some("Song")
+}
+
+
+test "sibling filename parsing detects artist prefixes and musical bases" {
+    let cover: SiblingNameInfo = sibling_parse_filename("Duran Duran feat Mele Mel - White Lines (Don't Do It).mp3")
+    assert cover.artist == "Duran Duran feat Mele Mel"
+    assert cover.title == "White Lines (Don't Do It)"
+    assert cover.base == "White Lines (Don't Do It)"
+    let vinyl: SiblingNameInfo = sibling_parse_filename("A1 - Just Can't Help Me (Club Mix).mp3")
+    assert vinyl.artist == ""
+    assert vinyl.title == "Just Can't Help Me (Club Mix)"
+    assert vinyl.base == "Just Can't Help Me"
+    assert discogs_base_title("Song (Don't Do It) (Club Mix)") == "Song (Don't Do It)"
+    assert path_file_name("C:\\music\\A1 - Just Can't Help Me (Club Mix).mp3") == "A1 - Just Can't Help Me (Club Mix).mp3"
+    assert path_parent_dir("C:\\music\\A1 - Just Can't Help Me (Club Mix).mp3") == "C:\\music"
+    assert path_parent_dir("C:\\A1 - Just Can't Help Me (Club Mix).mp3") == "C:\\"
+    assert join_sibling_path("C:\\music", "A2 - Just Can't Help Me (Underground Mix).mp3") == "C:\\music\\A2 - Just Can't Help Me (Underground Mix).mp3"
+}
+
+test "sibling hint infers vinyl mix artist and seeds Discogs" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/A1 - Just Can't Help Me (Club Mix).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        std.sys.Fs.write("/music/A2 - Just Can't Help Me (Underground Mix).mp3", mp3_tag_fixture("Just Can't Help Me (Underground Mix)", "2 Examples"))?
+        std.sys.Fs.write("/music/99 - Unrelated Song.mp3", mp3_tag_fixture("Unrelated Song", "Decoy Artist"))?
+        let seed: Canonical = std.Default.default()
+        let outcome: SiblingHintOutcome = infer_sibling_hint(target.clone(), seed.clone())
+        assert outcome.warnings.contains("sibling_hint: inferred artist '2 Examples' from 'A2 - Just Can't Help Me (Underground Mix).mp3'")
+        assert outcome.hint.is_some()
+        let h: SiblingHint = outcome.hint.unwrap_or(SiblingHint { artist: "", title: "", source_file: "" })
+        assert h.artist == "2 Examples"
+        assert h.title == "Just Can't Help Me (Club Mix)"
+
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=2+Examples&track=Just+Can%27t+Help+Me" }, 200, "{\"results\":[{\"id\":101,\"type\":\"release\",\"title\":\"2 Examples - Just Can't Help Me\",\"year\":\"1994\"}]}")
+        http.ClientStubCtrl.on_get("/releases/101", 200, "{\"id\":101,\"title\":\"Just Can't Help Me\",\"artists\":[{\"name\":\"2 Examples\"}],\"released\":\"1994-01-01\",\"tracklist\":[{\"position\":\"A1\",\"title\":\"Just Can't Help Me (Club Mix)\",\"type_\":\"track\"},{\"position\":\"A2\",\"title\":\"Just Can't Help Me (Underground Mix)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/101\"}")
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None, sibling_artist: h.artist.clone(), sibling_title: h.title.clone() }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", seed, opts)?
+        assert lookup.release.id == 101u64
+        assert lookup.hit.is_some()
+        let hit: DgTrackHit = lookup.hit.unwrap_or(DgTrackHit { number: 0u64, total: 0u64, disc: 0u64, disc_total: 0u64, title: "", position: "", score: 0u64, duration_s: .None })
+        assert hit.title == "Just Can't Help Me (Club Mix)"
+        assert lookup.patch.artist == .Some("2 Examples")
+        assert lookup.patch.title == .Some("Just Can't Help Me (Club Mix)")
+        assert lookup.confidence_level != "low"
+    }
+}
+
+test "sibling hint infers numbered sibling artist" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ride")?
+        let target: str = "/ride/05. Ride Like The Wind (Moto Blanco Dub).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        std.sys.Fs.write("/ride/02. Ride Like The Wind (Audio-Fraud Club Mix).mp3", mp3_tag_fixture("Ride Like The Wind (Audio-Fraud Club Mix)", "Audio-Fraud Ft Peyton"))?
+        let outcome: SiblingHintOutcome = infer_sibling_hint(target, std.Default.default())
+        assert outcome.hint.is_some()
+        let h: SiblingHint = outcome.hint.unwrap_or(SiblingHint { artist: "", title: "", source_file: "" })
+        assert h.artist == "Audio-Fraud Ft Peyton"
+        assert h.title == "Ride Like The Wind (Moto Blanco Dub)"
+    }
+}
+
+test "sibling hint accepts flac candidates and ignores placeholder artists" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/flac-sibling")?
+        let target: str = "/flac-sibling/A1 - Reallongtitle (Club Mix).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        let entries: Vec<str> = []
+        entries.push("title=Reallongtitle (Underground Mix)")
+        entries.push("artist=Flac Artist")
+        std.sys.Fs.write("/flac-sibling/A2 - Reallongtitle (Underground Mix).flac", flac_fixture_with_vorbis(test_vorbis_body_entries(entries)))?
+        let outcome: SiblingHintOutcome = infer_sibling_hint(target, std.Default.default())
+        assert outcome.hint.is_some()
+        let h: SiblingHint = outcome.hint.unwrap_or(SiblingHint { artist: "", title: "", source_file: "" })
+        assert h.artist == "Flac Artist"
+
+        std.sys.Fs.make_dir_all("/placeholder-sibling")?
+        std.sys.Fs.write("/placeholder-sibling/A1 - Reallongtitle (Club Mix).mp3", untagged_mp3_fixture())?
+        std.sys.Fs.write("/placeholder-sibling/A2 - Reallongtitle (Underground Mix).mp3", mp3_tag_fixture("Reallongtitle (Underground Mix)", "Unknown Artist"))?
+        let out2: SiblingHintOutcome = infer_sibling_hint("/placeholder-sibling/A1 - Reallongtitle (Club Mix).mp3", std.Default.default())
+        assert out2.hint.is_none()
+    }
+}
+
+test "sibling hint cover-song guard rejects conflicting filename artist" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/covers")?
+        let target: str = "/covers/Duran Duran feat Mele Mel - White Lines (Don't Do It).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        std.sys.Fs.write("/covers/Grandmaster Flash & Melle Mel - White Lines (Don't Do It).mp3", mp3_tag_fixture("White Lines (Don't Do It)", "Grandmaster Flash & Melle Mel"))?
+        let outcome: SiblingHintOutcome = infer_sibling_hint(target, std.Default.default())
+        assert outcome.hint.is_none()
+        assert outcome.warnings.len() == 0u64
+    }
+}
+
+test "sibling hint normalized artists reach consensus" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/consensus")?
+        let target: str = "/consensus/A1 - Reallongtitle (Club Mix).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        std.sys.Fs.write("/consensus/A2 - Reallongtitle (Underground Mix).mp3", mp3_tag_fixture("Reallongtitle (Underground Mix)", "72 - CREW"))?
+        std.sys.Fs.write("/consensus/B01-Reallongtitle (Dub).mp3", mp3_tag_fixture("Reallongtitle (Dub)", "72 crew"))?
+        let outcome: SiblingHintOutcome = infer_sibling_hint(target, std.Default.default())
+        assert outcome.hint.is_some()
+        let h: SiblingHint = outcome.hint.unwrap_or(SiblingHint { artist: "", title: "", source_file: "" })
+        assert norm_artist(h.artist) == "72 crew"
+    }
+}
+
+test "sibling hint genuinely conflicting artists abort with warning" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/conflict")?
+        let target: str = "/conflict/A1 - Reallongtitle (Club Mix).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        std.sys.Fs.write("/conflict/A2 - Reallongtitle (Underground Mix).mp3", mp3_tag_fixture("Reallongtitle (Underground Mix)", "Alpha Artist"))?
+        std.sys.Fs.write("/conflict/B01-Reallongtitle (Dub).mp3", mp3_tag_fixture("Reallongtitle (Dub)", "Beta Artist"))?
+        let outcome: SiblingHintOutcome = infer_sibling_hint(target, std.Default.default())
+        assert outcome.hint.is_none()
+        assert outcome.warnings.len() == 1u64
+        assert outcome.warnings[0].contains("sibling_hint: conflicting sibling artists (")
+        assert outcome.warnings[0].contains("); skipped")
+    }
+}
+
+test "sibling hint skips generic placeholders and short titles" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/generic1")?
+        std.sys.Fs.write("/generic1/A1 - Track 01.mp3", untagged_mp3_fixture())?
+        std.sys.Fs.write("/generic1/A2 - Track 01.mp3", mp3_tag_fixture("Track 01", "Artist"))?
+        let out1: SiblingHintOutcome = infer_sibling_hint("/generic1/A1 - Track 01.mp3", std.Default.default())
+        assert out1.hint.is_none()
+
+        std.sys.Fs.make_dir_all("/generic2")?
+        std.sys.Fs.write("/generic2/A1 - Intro.mp3", untagged_mp3_fixture())?
+        std.sys.Fs.write("/generic2/A2 - Intro.mp3", mp3_tag_fixture("Intro", "Artist"))?
+        let out2: SiblingHintOutcome = infer_sibling_hint("/generic2/A1 - Intro.mp3", std.Default.default())
+        assert out2.hint.is_none()
+
+        std.sys.Fs.make_dir_all("/short")?
+        std.sys.Fs.write("/short/A1 - Fire.mp3", untagged_mp3_fixture())?
+        std.sys.Fs.write("/short/A2 - Fire.mp3", mp3_tag_fixture("Fire", "Artist"))?
+        let out3: SiblingHintOutcome = infer_sibling_hint("/short/A1 - Fire.mp3", std.Default.default())
+        assert out3.hint.is_none()
+    }
+}
+
+
+test "sibling hint needed treats unknown artist as placeholder" {
+    let c: Canonical = std.Default.default()
+    assert sibling_hint_needed(c.clone(), .None, .None)
+    c.artist = .Some("Unknown Artist")
+    assert sibling_hint_needed(c.clone(), .None, .None)
+    assert field_empty(c.clone(), "artist")
+    c.artist = .Some("Real Artist")
+    assert !sibling_hint_needed(c.clone(), .None, .None)
+    assert !field_empty(c.clone(), "artist")
+    let c2: Canonical = std.Default.default()
+    c2.album_artist = .Some("Real Album Artist")
+    assert !sibling_hint_needed(c2, .None, .None)
 }

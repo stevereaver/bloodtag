@@ -21,13 +21,15 @@
           "discogs_style": { "type": "string" },
           "discogs_year": { "type": "string" },
           "acoustid": { "type": "boolean" },
-          "recognizer": { "type": "boolean" }
+          "recognizer": { "type": "boolean" },
+          "sibling_hints": { "type": "boolean" }
         }
       }
     },
     "dry_run": { "type": "boolean" },
     "force": { "type": "boolean" },
     "no_backup": { "type": "boolean" },
+    "sibling_hints": { "type": "boolean" },
     "discogs": {
       "type": "object",
       "additionalProperties": false,

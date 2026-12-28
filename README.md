@@ -27,8 +27,8 @@ bloodtag set FILE [--dry-run] [--force] [--no-backup]
 bloodtag batch MANIFEST
 bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
                      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]
-                     [--recognizer-cmd CMD] [--discogs-genre GENRE]
-                     [--discogs-style STYLE] [--discogs-year YEAR]
+                     [--recognizer-cmd CMD] [--sibling-hints]
+                     [--discogs-genre GENRE] [--discogs-style STYLE] [--discogs-year YEAR]
                      [--dry-run] [--force] [--no-backup]
 ```
 
@@ -36,7 +36,7 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
 - `validate` â€” same parse/validation as `get` without modifying anything; intended as an agent preflight check.
 - `set` â€” read a JSON patch object from stdin, apply it, write safely, re-parse and verify, and return the resulting metadata.
 - `batch` â€” read a manifest JSON file describing multiple `set` operations; all operations are validated before any write.
-- `discogs` — look the file up on the Discogs API, score candidate releases, and fill *empty* canonical fields from the best match (see below). Optional `--acoustid` runs an `fpcalc`/AcoustID fingerprint preflight first; `--recognizer-cmd` adds a secondary audio-recognizer fallback; `--discogs-genre`/`--discogs-style`/`--discogs-year` narrow searches for genre-specific crates; `--release-id` pins a release directly.
+- `discogs` — look the file up on the Discogs API, score candidate releases, and fill *empty* canonical fields from the best match (see below). Optional `--acoustid` runs an `fpcalc`/AcoustID fingerprint preflight first; `--recognizer-cmd` adds a secondary audio-recognizer fallback; `--sibling-hints` can cautiously infer a missing artist from same-title tagged siblings; `--discogs-genre`/`--discogs-style`/`--discogs-year` narrow searches for genre-specific crates; `--release-id` pins a release directly.
 
 ## JSON contract
 
@@ -80,11 +80,13 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
     { "file": "a.mp3", "patch": { "title": "A" } },
     { "file": "b.flac", "patch": { "artist": "B" }, "discogs": true,
       "discogs_release_id": 12345, "acoustid": true, "recognizer": true,
-      "discogs_genre": "House", "discogs_style": "Deep House", "discogs_year": "1994" }
+      "sibling_hints": true, "discogs_genre": "House",
+      "discogs_style": "Deep House", "discogs_year": "1994" }
   ],
   "dry_run": false,
   "force": false,
   "no_backup": false,
+  "sibling_hints": false,
   "discogs": { "token": "...", "interval_ms": 1100,
                "genre": "Electronic", "style": "Techno", "year": "1992" },
   "acoustid": { "api_key": "...", "fpcalc": "fpcalc", "min_score": 0.8 },
@@ -95,6 +97,7 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
 - `discogs: true` on an operation runs a Discogs lookup for that file during the validation phase; fields the lookup fills that are empty in the file's tags are applied *before* the explicit `patch`, so the patch always wins on conflicts.
 - `discogs_release_id` pins the lookup to one Discogs release, skipping `/database/search`.
 - `acoustid: true` on an operation (together with `discogs: true`) runs the AcoustID preflight for that file before matching.
+- `sibling_hints` is off by default. Set it to `true` at the top level as a batch default (or on one operation to override the default) to let a Discogs item with no artist infer a search seed from tagged sibling files whose filenames share the same normalized base title.
 - `discogs.token` is optional when `DISCOGS_TOKEN` is set in the environment. `discogs.interval_ms` overrides the default 1100 ms minimum spacing between API calls. Optional top-level `discogs.genre`, `discogs.style`, and `discogs.year` narrow every Discogs search pass for the batch; per-item `discogs_genre`, `discogs_style`, and `discogs_year` override them (use an empty override value to disable a top-level filter for one item). Omit them for unfiltered searches.
 - `acoustid.api_key` is optional when `ACOUSTID_API_KEY` is set (or `--acoustid-key` on the CLI). `acoustid.fpcalc` overrides the `fpcalc` binary path; `acoustid.min_score` sets the minimum AcoustID score (default 0.80).
 - Top-level `recognizer.cmd` configures a secondary recognizer run as `<cmd> [args...] <FILE>` with a 60 second timeout. It is enabled by default for Discogs items when AcoustID is absent, misses, or conflicts; per-item `"recognizer": false` opts out and `"recognizer": true` requests it explicitly.
@@ -170,12 +173,13 @@ Failure:
 
 ## Discogs backfill
 
-`bloodtag discogs FILE` searches the [Discogs API](https://www.discogs.com/developers) for the file's release and fills metadata fields that are currently empty. It never overwrites existing values. Placeholder values count as empty for backfill: genre values `"Other"`, `"Unknown"`, and `"None"` (case-insensitive), genre/album values containing URL/domain spam (`www.`, `http://`, `https://`, or common TLDs such as `.com`/`.net`/`.org`), zero dates/years (`"0"`, `"0000"`), and generic CD-rip titles such as `Track 08`/`audiotrack 17`, plus any title still ending in `.mp3` or `.flac`.
+`bloodtag discogs FILE` searches the [Discogs API](https://www.discogs.com/developers) for the file's release and fills metadata fields that are currently empty. It never overwrites existing values. Placeholder values count as empty for backfill: artist values `"Unknown"`, `"Unknown Artist"`, and `"Unknown Artists"` (case-insensitive), genre values `"Other"`, `"Unknown"`, and `"None"` (case-insensitive), genre/album values containing URL/domain spam (`www.`, `http://`, `https://`, or common TLDs such as `.com`/`.net`/`.org`), zero dates/years (`"0"`, `"0000"`), and generic CD-rip titles such as `Track 08`/`audiotrack 17`, plus any title still ending in `.mp3` or `.flac`.
 
 - **Token:** Discogs requires a personal access token. Provide it via `--token`, the `DISCOGS_TOKEN` environment variable, or `discogs.token` in a batch manifest.
 - **Search:** uses `album_artist`/`artist` plus `album` when present; otherwise `artist` plus `track` (title). Discovery uses a rate-gated fallback ladder aimed at vinyl/12-inch singles: (1) structured search with trailing mix/version parentheses stripped from the search title while the full title is retained for tracklist scoring, (2) when that pass is weak — including when a scene/Beatport pack name in `album` misses — retry albumless `artist + track=<base title>` and `artist + release_title=<base title>` searches, and (3) free-text `q=` searches with and then without the mix descriptor. The ladder stops as soon as a pass yields a real tracklist match with non-low confidence. `/database/search` hits are scored on artist alignment (exact normalized match beats token containment â€” an exact `"Fire"` credit outranks `"Earth, Wind & Fire"` releases that contain the track), then the top candidates (up to 5 per pass) are fetched and re-scored on artist match, tracklist match (exact title + mix descriptor > base title > no match), and audio-duration proximity. Earliest year is a tiebreak among verified matches; when score and year also tie, the smaller `duration_diff_s` wins.
 - **Normalization:** track matching ignores punctuation (`"Damn It"` matches `"Damn' It"`), preserves mix/version descriptors (`(Fly Version)`, `(Club Mix)`), and Discogs ` (N)` disambiguation suffixes are stripped from artist names. `disc_number`/`disc_total` are only written for multi-disc releases. Numeric ID3 genre references in `TCON` (for example `(31)` or `(17)Rock`) are decoded using the standard ID3v1/Winamp genre table before matching/backfill.
 - **DJ/ripper title cleanup:** before constructing search queries and scoring tracklist titles, bloodtag internally strips common DJ filename debris: leading BPM + Camelot prefixes (`150 - 3A - ...`, `130 5A ...`), leading track/vinyl positions (`031_`, `208 - `, `08-`, `A1 - `, `B02-`), trailing `.mp3`/`.flac` extensions, duplicate copy markers such as `(1)`, `(unknown mix)`/`(unknown)`, domain/ripper tags such as `(0daymusic.org)`, bare trailing URL/domain spam such as ` www.0dayrelease.com` or `.0dayrelease.com`, and bracketed ripper stamps. Musical descriptors such as `(Extended Mix)`, `(Vocal Version)`, `(Club Mix)`, and `(Fly Version)` are preserved for mix-aware track scoring. This cleanup is search-only metadata normalization and does not overwrite a non-placeholder existing `title` tag.
+- **Sibling hints:** `--sibling-hints` (or batch `sibling_hints`) is an opt-in pre-search hint for files whose artist is still empty after tags/patch and any AcoustID/recognizer evidence. It derives a normalized base title from the non-placeholder title tag or filename, scans only same-directory `.mp3`/`.flac` filenames that share that base title, and reads tags only from those filename-matched candidates. All tagged matching siblings must agree after artist normalization; conflicting artists abort with a warning. An explicit `Artist - Title` prefix in the target filename is a cover-song guard: siblings whose tagged artist does not agree with it are rejected. The unanimous sibling artist (and the target's cleaned filename title with its mix descriptor when it has no real title tag) only seeds the normal Discogs search and confidence scoring; it is not copied blindly, and successful inference is reported as a non-fatal `sibling_hint:` warning.
 - **Optional search filters:** `--discogs-genre GENRE`, `--discogs-style STYLE`, and `--discogs-year YEAR` (or batch `discogs.genre`/`style`/`year`, with per-item `discogs_genre`/`discogs_style`/`discogs_year` overrides) append non-empty `genre=`, `style=`, and `year=` parameters to every `/database/search` fallback request. They are useful when tagging a genre-specific crate or disambiguating common titles; when omitted, search behavior is unchanged. The year string is passed through to Discogs (for example `1992`, or a range such as `1990-1995` when supported by the API).
 - **Release pinning:** `--release-id ID` (or `"discogs_release_id"` in a batch item) skips the search and fetches `/releases/{id}` directly.
 - **Release data:** `title` from the matched tracklist title (falling back to the AcoustID title when no tracklist row matches), `artist`/`album_artist` from release artists, `album` from the release title, `date`/`year` from `released` (falling back to the integer `year`), `genre` from `styles` (or `genres`), `comment` from the first label catno, and `track_number`/`track_total`/`disc_number`/`disc_total` from the matched tracklist position (matched by normalized title over the flat `tracklist`; disc assignment uses `disc-track` positions, vinyl side letters, numeric restarts, and `Disc N`/`CD N` headings, with disc totals derived from audio `formats`).

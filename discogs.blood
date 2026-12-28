@@ -128,6 +128,12 @@ pub struct DgLookupOpts {
     pub style: str = "",
     /// Optional Discogs search year filter, passed through to Discogs (empty means unfiltered).
     pub year: str = "",
+    /// Non-authoritative artist inferred from a tagged sibling file; used only
+    /// to seed the Discogs query when no stronger artist evidence exists.
+    pub sibling_artist: str = "",
+    /// Cleaned filename title (including mix descriptor) used only to seed the
+    /// query when the file has no non-placeholder title tag.
+    pub sibling_title: str = "",
 }
 
 /// Result of a Discogs lookup: the release, the matched track, the patch of
@@ -614,6 +620,42 @@ pub fn discogs_clean_title(s: str) -> str {
     collapse_spaces(std.text.trim(cur))
 }
 
+/// Cleans a title and removes trailing musical mix/version descriptors while
+/// preserving non-musical parenthetical title text such as "(Don't Do It)".
+pub fn discogs_base_title(s: str) -> str {
+    let cur: str = discogs_clean_title(s)
+    loop {
+        let n: u64 = cur.len
+        if n < 3u64 { return collapse_spaces(std.text.trim(cur)) }
+        let close: u8 = cur.byte(n - 1u64)
+        let open: u8 = 0u8
+        if close == 41u8 {
+            open = 40u8
+        } else if close == 93u8 {
+            open = 91u8
+        } else {
+            return collapse_spaces(std.text.trim(cur))
+        }
+        let lp: u64 = 0u64
+        let found: bool = false
+        for i in 0u64..n - 1u64 {
+            if cur.byte(i) == open {
+                lp = i
+                found = true
+            }
+        }
+        if !found || lp == 0u64 { return collapse_spaces(std.text.trim(cur)) }
+        let inner: str = std.text.lower(std.text.trim(cur[lp + 1u64..n - 1u64].clone()))
+        if !descriptor_is_musical(inner) {
+            return collapse_spaces(std.text.trim(cur))
+        }
+        let base: str = std.text.trim(cur[0u64..lp].clone())
+        if base.len == 0u64 { return collapse_spaces(std.text.trim(cur)) }
+        cur = base
+    }
+    collapse_spaces(std.text.trim(cur))
+}
+
 /// Removes a trailing Discogs disambiguation suffix like " (4)" or " (12)".
 fn strip_dg_suffix(s: str) -> str {
     let cur: str = std.text.trim(s)
@@ -1074,6 +1116,11 @@ pub fn generic_track_title(s: str) -> bool {
     false
 }
 
+fn placeholder_artist_value(s: str) -> bool {
+    let a: str = std.text.lower(std.text.trim(strip_dg_suffix(s)))
+    a == "unknown" || a == "unknown artist" || a == "unknown artists"
+}
+
 fn placeholder_genre_value(s: str) -> bool {
     let g: str = std.text.lower(std.text.trim(s))
     g == "other" || g == "unknown" || g == "none" || url_spam_text(g)
@@ -1096,6 +1143,7 @@ fn optional_placeholder(c: Option<str>, kind: str) -> bool {
             if kind == "genre" { return placeholder_genre_value(v) }
             if kind == "album" { return placeholder_album_value(v) }
             if kind == "date" || kind == "year" { return placeholder_date_value(v) }
+            if kind == "artist" { return placeholder_artist_value(v) }
             false
         },
         .None => true,
@@ -1104,9 +1152,9 @@ fn optional_placeholder(c: Option<str>, kind: str) -> bool {
 
 fn field_empty(c: Canonical, name: str) -> bool {
     if name == "title" { return optional_placeholder(c.title, "title") }
-    if name == "artist" { return c.artist.is_none() || c.artist == .Some("") }
+    if name == "artist" { return optional_placeholder(c.artist, "artist") }
     if name == "album" { return optional_placeholder(c.album, "album") }
-    if name == "album_artist" { return c.album_artist.is_none() || c.album_artist == .Some("") }
+    if name == "album_artist" { return optional_placeholder(c.album_artist, "artist") }
     if name == "composer" { return c.composer.is_none() || c.composer == .Some("") }
     if name == "comment" { return c.comment.is_none() || c.comment == .Some("") }
     if name == "genre" { return optional_placeholder(c.genre, "genre") }
@@ -1852,12 +1900,29 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
     }
     let artist: str = opt_str(c.album_artist)
     if artist.len == 0u64 { artist = opt_str(c.artist) }
+    let sibling_artist: str = std.text.trim(opts.sibling_artist.clone())
+    if sibling_artist.len > 0u64 && placeholder_artist_value(artist.clone()) {
+        let track_artist: str = opt_str(c.artist)
+        if track_artist.len > 0u64 && !placeholder_artist_value(track_artist.clone()) {
+            artist = track_artist
+        } else {
+            artist = ""
+        }
+    }
     let album: str = opt_str(c.album)
     let file_title: str = opt_str(c.title)
     let file_title_generic: bool = generic_track_title(file_title)
     let file_title_search: str = discogs_clean_title(file_title)
     let title: str = file_title_search.clone()
     let match_title: str = file_title_search.clone()
+    if artist.len == 0u64 && sibling_artist.len > 0u64 {
+        artist = sibling_artist.clone()
+    }
+    let sibling_title: str = std.text.trim(opts.sibling_title.clone())
+    if sibling_title.len > 0u64 && (file_title.len == 0u64 || file_title_generic) {
+        title = sibling_title.clone()
+        match_title = sibling_title.clone()
+    }
     let has_real_aid_title: bool = false
     let pin: Option<u64> = opts.release_id
     let source: str = "discogs"

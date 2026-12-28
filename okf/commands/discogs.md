@@ -11,8 +11,8 @@ generated: { by: devin/swe-2-flash, at: "2026-12-27T07:35:00Z" }
 ```
 bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
                      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]
-                     [--recognizer-cmd CMD] [--discogs-genre GENRE]
-                     [--discogs-style STYLE] [--discogs-year YEAR]
+                     [--recognizer-cmd CMD] [--sibling-hints]
+                     [--discogs-genre GENRE] [--discogs-style STYLE] [--discogs-year YEAR]
                      [--dry-run] [--force] [--no-backup]
 ```
 
@@ -63,6 +63,7 @@ row matches), `artist`, `album_artist`, `album`, `date`/`year`, `genre` (from
 `styles`, fallback `genres`), `comment` (first label catno), and
 `track_number`/`track_total`/`disc_number`/`disc_total` from the matched
 tracklist position. For backfill purposes, placeholders count as empty:
+artist `"Unknown"`/`"Unknown Artist"`/`"Unknown Artists"` (case-insensitive),
 genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), genre/album values
 containing URL/domain spam (`www.`, `http://`, `https://`, or common TLDs such
 as `.com`/`.net`/`.org`), zero date/year `"0"`/`"0000"`, and generic CD-rip
@@ -88,6 +89,22 @@ such as `(1)`, `(unknown mix)`/`(unknown)`, domain tags such as
 ripper stamps. Musical mix/version
 descriptors such as `(Extended Mix)`, `(Vocal Version)`, `(Club Mix)`, and
 `(Fly Version)` are preserved for mix-aware tracklist scoring.
+
+# Sibling hints
+
+`--sibling-hints` is off by default. When the file still has no artist after
+existing tags (and any AcoustID/recognizer evidence), bloodtag derives a
+normalized base title from the non-placeholder title tag or filename, scans the
+parent directory's `.mp3`/`.flac` filenames first, and opens tags only on files
+whose filenames derive the same base title. It refuses titles shorter than five
+characters and generic placeholders such as `Track 01`, `intro`, `outro`, and
+`untitled`; all tagged matching siblings must agree after artist normalization.
+An explicit `Artist - Title` prefix in the target filename is a cover-song
+guard, so a disagreeing sibling artist is rejected. The unanimous sibling artist
+(and the cleaned filename title including its mix descriptor when no real title
+tag exists) only seeds the normal Discogs search and confidence scoring — it is
+never blindly copied. Successful use adds a non-fatal `sibling_hint:` warning
+naming the source sibling; conflicting sibling artists abort with a warning.
 
 # Optional search filters
 
