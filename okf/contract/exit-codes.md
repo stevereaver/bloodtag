@@ -15,7 +15,7 @@ sources:
 
 | Code | Meaning | Typical `error.code` |
 | :---- | :---- | :---- |
-| 0 | Success | — |
+| 0 | Success (for `scan`, completed tree scan even if individual files failed) | — |
 | 1 | Operational/IO failure | `io_error`, `malformed`, `too_large` |
 | 2 | Invalid JSON or request | `invalid_json`, `bad_request` |
 | 3 | Unsupported or unsafe operation | `unsupported`, `unsafe` |

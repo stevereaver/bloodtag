@@ -44,6 +44,22 @@ Success shape:
 `batch` returns `{ "ok": true, "command": "batch", "results": [ ... ] }`
 with one per-file response per operation.
 
+`scan` returns a summary envelope. A completed scan exits 0 even when
+individual files fail; inspect `failed` and the aggregated `errors` buckets:
+
+```json
+{
+  "ok": true, "command": "scan", "root": "E:\\Music",
+  "total_files": 1000, "scanned_ok": 980, "failed": 20,
+  "written_rows": 1000,
+  "formats": [{ "format": "mp3", "version": "2.4", "count": 980 }],
+  "missing": { "artist": 10, "title": 8, "both_artist_title": 6,
+               "genre": 100, "placeholder_genre": 30, "year": 200 },
+  "errors": [{ "code": "unsupported", "message": "...", "count": 20 }],
+  "csv": "library.csv", "jsonl": null
+}
+```
+
 # Failure shape
 
 ```json

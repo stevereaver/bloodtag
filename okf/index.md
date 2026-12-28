@@ -1,7 +1,7 @@
 ---
 okf_version: "0.3"
 title: bloodtag
-description: Knowledge bundle for the bloodtag CLI, an agent-facing MP3/FLAC metadata tool written in Blood. Use it for tag inspection, patching, batch edits, Discogs backfill, JSON contracts, and build/test questions.
+description: Knowledge bundle for the bloodtag CLI, an agent-facing MP3/FLAC metadata tool written in Blood. Use it for tag inspection, directory scanning/inventory, patching, batch edits, Discogs backfill, JSON contracts, and build/test questions.
 ---
 
 # Tool
@@ -12,6 +12,7 @@ description: Knowledge bundle for the bloodtag CLI, an agent-facing MP3/FLAC met
 
 * [get](commands/get.md) - Parse a file and return canonical fields, raw frames, warnings, and format info.
 * [validate](commands/validate.md) - Read-only preflight check; same parse as `get`.
+* [scan](commands/scan.md) - Recursive directory inventory with streaming CSV/JSONL output and aggregate missing-metadata counts.
 * [set](commands/set.md) - Apply a JSON patch from stdin with backup, atomic write, and re-parse verification.
 * [batch](commands/batch.md) - Apply many `set` operations from a manifest; all-or-nothing at validation.
 * [discogs](commands/discogs.md) - Look up a release on Discogs and fill empty fields only.

@@ -1,6 +1,6 @@
 ---
 name: bloodtag
-description: Inspect, validate, patch, and Discogs-backfill metadata on MP3 (ID3v2.2/v2.3/v2.4) and FLAC (Vorbis comments) audio files using the bloodtag CLI in this repository. Use when a user asks to read, fix, normalize, batch-edit, or backfill tags on audio files.
+description: Inspect, scan, validate, patch, and Discogs-backfill metadata on MP3 (ID3v2.2/v2.3/v2.4) and FLAC (Vorbis comments) audio files using the bloodtag CLI in this repository. Use when a user asks to read, inventory, fix, normalize, batch-edit, or backfill tags on audio files.
 ---
 
 # bloodtag
@@ -23,6 +23,8 @@ Invoke it as `./bloodtag.exe` from the repo root or by absolute path.
 ```
 bloodtag get FILE
 bloodtag validate FILE
+bloodtag scan DIR [--no-recursive] [--all-audio] [--missing-only]
+                  [--csv FILE] [--jsonl FILE] [--limit N] [--progress]
 bloodtag set FILE [--dry-run] [--force] [--no-backup]
 bloodtag batch MANIFEST [--dry-run equivalent via manifest flags]
 bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
@@ -35,12 +37,34 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
 - `get` / `validate` — parse and report canonical `fields`, `pictures` (metadata
   only, never bytes), `raw` frame/block summary, `unsupported`, `warnings`,
   `format`, `version`, `id3v1`. `validate` is the preflight check.
+- `scan` — recursively inventories `.mp3`/`.flac` in one process using positioned metadata reads; optionally streams CSV/JSONL rows and summarizes missing artist/title/year/genre plus parse errors.
 - `set` — reads a **patch JSON object from stdin**, applies it, backs up,
   writes atomically, re-parses and verifies, returns the resulting metadata.
 - `batch` — reads a manifest JSON file; every operation is validated in memory
   before any write (all-or-nothing at validation stage).
 - `discogs` — searches the Discogs API for the file's release and fills
   **empty** fields only; see "Discogs backfill" below.
+
+## Directory inventory / backfill discovery
+
+Use `scan` before large batch jobs instead of spawning `get` per file:
+
+```sh
+bloodtag scan E:\Music --csv library.csv --jsonl library.jsonl --progress
+bloodtag scan E:\Music --missing-only --csv missing.csv
+```
+
+- Recursive by default; `--no-recursive` inspects only immediate children. Skips
+  `$RECYCLE.BIN`, `System Volume Information`, `found.000`, and `.git`.
+- `--all-audio` includes `.m4a`, `.wav`, `.aif`, `.aiff`, `.wma`, `.ogg`,
+  `.opus`, and `.aac` as unsupported rows/counters.
+- `--missing-only` writes only successfully parsed rows missing artist, title,
+  year, or genre (`Other`/`Unknown`/`None`/URL spam genres count as missing).
+- `--limit N` samples the first N candidates. `--progress` writes only to stderr.
+- A completed scan exits 0 even with corrupt/unsupported files; inspect
+  `failed`, `errors`, `missing`, and `formats` in the stdout summary. CSV is
+  UTF-8 BOM + RFC 4180 escaping; JSONL is one compact success/error object per
+  scanned file. Rows stream incrementally.
 
 ## Patch object (stdin for `set`, `patch` in batch items)
 
@@ -276,7 +300,7 @@ self-contained executable/wrapper there; use batch `args` for an interpreter.
 
 ## Recommended agent workflow
 
-1. `bloodtag validate FILE` (or `get`) to inspect current tags and warnings.
+1. For library-scale work, start with `bloodtag scan DIR --csv inventory.csv --jsonl inventory.jsonl` and use `written_rows`/`missing`/`errors` to build a backfill list. For one file, `bloodtag validate FILE` (or `get`) inspects current tags and warnings.
 2. For Discogs backfill: `bloodtag discogs FILE --dry-run` first; check the
    `discogs` match block (right release? `confidence_level`? sensible
    `filled` list? better `candidates` entry to pin via `--release-id`?)
@@ -305,7 +329,7 @@ self-contained executable/wrapper there; use batch `args` for an interpreter.
 
 ## Repo layout
 
-`main.blood` CLI/batch pipeline · `discogs.blood` Discogs client + scoring ·
+`main.blood` CLI/batch pipeline · `scan.blood` directory inventory/CSV/JSONL · `discogs.blood` Discogs client + scoring ·
 `siblings.blood` filename-first sibling inference/indexes and filename hints ·
 `acoustid.blood` fpcalc/AcoustID ranking/conflict detection/MusicBrainz preflight ·
 `recognizer.blood` external recognizer process hook ·

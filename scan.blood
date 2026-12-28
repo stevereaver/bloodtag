@@ -1,0 +1,456 @@
+namespace bloodtag
+
+/// Configuration for one directory-tree inventory scan.
+pub struct ScanOptions {
+    pub root: str,
+    pub recursive: bool = true,
+    pub all_audio: bool = false,
+    pub missing_only: bool = false,
+    pub csv_path: Option<str> = .None,
+    pub jsonl_path: Option<str> = .None,
+    pub limit: Option<u64> = .None,
+    pub progress: bool = false,
+}
+
+/// Aggregate counters mutable while scanning. Tag rows themselves are streamed
+/// and dropped per file rather than accumulated.
+struct ScanCounters {
+    total_files: u64 = 0,
+    scanned_ok: u64 = 0,
+    failed: u64 = 0,
+    written_rows: u64 = 0,
+    formats: Vec<ScanFormatCount> = [],
+    missing: ScanMissing = ScanMissing {},
+    errors: Vec<ScanErrorCount> = [],
+}
+
+fn scan_system_dir(name: str) -> bool {
+    let n: str = std.text.lower(std.text.trim(name))
+    n == "$$recycle.bin" || n == "system volume information" || n == "found.000" || n == ".git"
+}
+
+fn scan_extension(name: str) -> str {
+    let dot: u64 = 0u64
+    let found: bool = false
+    for i in 0..name.len {
+        if name.byte(i) == 46u8 {
+            dot = i
+            found = true
+        }
+    }
+    if !found || dot + 1u64 >= name.len { return "" }
+    std.text.lower(name[dot + 1u64..name.len].clone())
+}
+
+fn scan_audio_candidate(name: str, all_audio: bool) -> bool {
+    let ext: str = scan_extension(name)
+    if ext == "mp3" || ext == "flac" { return true }
+    if !all_audio { return false }
+    ext == "m4a" || ext == "wav" || ext == "aif" || ext == "aiff" || ext == "wma"
+        || ext == "ogg" || ext == "opus" || ext == "aac"
+}
+
+fn scan_supported_container(name: str) -> bool {
+    let ext: str = scan_extension(name)
+    ext == "mp3" || ext == "flac"
+}
+
+fn scan_limit_reached(paths: Vec<str>, limit: Option<u64>) -> bool {
+    match limit {
+        .Some(n) => paths.len() >= n,
+        .None => false,
+    }
+}
+
+/// Collects candidate paths in deterministic name order. The root list error is
+/// fatal; unreadable nested directories are skipped so one protected folder does
+/// not invalidate an otherwise useful library inventory.
+fn scan_collect_dir(dir: str, recursive: bool, all_audio: bool, limit: Option<u64>, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } fails { AppError } {
+    if depth > 128u64 || scan_limit_reached(out, limit) { return }
+    let listed = try std.sys.Fs.list(dir.clone())
+    let entries: Vec<std.sys.DirEntry> = match move listed {
+        .Ok(v) => v,
+        .Err(_) => {
+            if depth == 0u64 {
+                fail AppError { code: "io_error", message: "cannot open scan directory" }
+            }
+            return
+        },
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for i in 0..entries.len() {
+        if scan_limit_reached(out, limit) { return }
+        let e = entries[i].clone()
+        let child: str = join_sibling_path(dir.clone(), e.name.clone())
+        if e.kind is std.sys.FileKind.Dir {
+            if recursive && !scan_system_dir(e.name.clone()) {
+                scan_collect_dir(child, recursive, all_audio, limit, mut out, depth + 1u64)?
+            }
+        } else if (e.kind is std.sys.FileKind.File || e.kind is std.sys.FileKind.Symlink) && scan_audio_candidate(e.name.clone(), all_audio) {
+            out.push(child)
+        }
+    }
+}
+
+fn scan_strip_root(root: str) -> str {
+    let base: str = root.clone()
+    while base.len > 1u64 && (base.ends_with("/") || base.ends_with("\\")) {
+        base = base[0u64..base.len - 1u64].clone()
+    }
+    base
+}
+
+fn scan_rel_path(root: str, path: str) -> str {
+    let base: str = scan_strip_root(root)
+    if path.len > base.len + 1u64 && path.starts_with(base.clone()) {
+        let b: u8 = path.byte(base.len)
+        if b == 47u8 || b == 92u8 {
+            return path[base.len + 1u64..path.len].clone()
+        }
+    }
+    path.clone()
+}
+
+fn scan_subfolder(rel: str) -> str {
+    let (at, found): (u64, bool) = path_last_sep(rel)
+    if !found { return "" }
+    rel[0u64..at].clone()
+}
+
+fn scan_opt_text(v: Option<str>) -> str {
+    match v {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+fn scan_opt_u64_text(v: Option<u64>) -> str {
+    let out: str = ""
+    match v {
+        .Some(n) => std.text.push_u64(mut out, n),
+        .None => (),
+    }
+    out
+}
+
+fn scan_opt_bool_text(v: Option<bool>) -> str {
+    match v {
+        .Some(b) => if b { "true" } else { "false" },
+        .None => "",
+    }
+}
+
+fn scan_join_notes(v: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..v.len() {
+        if i > 0u64 { out.push("; ") }
+        out.push(v[i].clone())
+    }
+    out
+}
+
+fn scan_flatten_comment(s: str) -> str {
+    let out: str = ""
+    for ch in s.chars() {
+        if ch == 13u32 || ch == 10u32 { out.push(" ") } else { out.push_char(ch) }
+    }
+    out
+}
+
+/// RFC 4180 escaping: quote fields containing comma, quote, CR, or LF and
+/// double embedded quotes.
+fn scan_csv_escape(s: str) -> str {
+    let quoted: bool = s.contains(",") || s.contains("\"") || s.contains("\r") || s.contains("\n")
+    if !quoted { return s.clone() }
+    let out: str = "\""
+    for ch in s.chars() {
+        if ch == 34u32 { out.push("\"\"") } else { out.push_char(ch) }
+    }
+    out.push("\"")
+    out
+}
+
+fn scan_csv_line(cols: Vec<str>) -> str {
+    let escaped: Vec<str> = []
+    for i in 0..cols.len() { escaped.push(scan_csv_escape(cols[i].clone())) }
+    let line: str = std.text.join(escaped, ",")
+    line.push("\r\n")
+    line
+}
+
+fn scan_csv_header() -> str {
+    "full_path,rel_path,subfolder,filename,ext,size_bytes,ok,format,version,id3v1,artist,title,album,album_artist,composer,genre,year,date,track_number,track_total,disc_number,disc_total,comment,pictures_count,unsupported,warnings,error_code,error_message\r\n"
+}
+
+fn scan_error_io() -> AppError {
+    AppError { code: "io_error", message: "cannot write scan output" }
+}
+
+fn scan_write_initial(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { AppError } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Truncate)? } catch {
+        std.sys.IoError { .. } => fail scan_error_io(),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    if bytes.len() > 0u64 {
+        try { std.sys.Fs.write_all(fd, bytes)? } catch {
+            std.sys.IoError { .. } => fail scan_error_io(),
+        }
+    }
+}
+
+fn scan_append_text(path: str, text: str) needs { std.sys.Fs } fails { AppError } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Append)? } catch {
+        std.sys.IoError { .. } => fail scan_error_io(),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.write_all(fd, text)? } catch {
+        std.sys.IoError { .. } => fail scan_error_io(),
+    }
+}
+
+fn scan_prepare_outputs(opts: ScanOptions) needs { std.sys.Fs } fails { AppError } {
+    match opts.csv_path.clone() {
+        .Some(path) => {
+            let bytes: Vec<u8> = []
+            bytes.push(239u8)
+            bytes.push(187u8)
+            bytes.push(191u8)
+            bytes.push_bytes(std.bytes.of_str(scan_csv_header()))
+            scan_write_initial(path, bytes)?
+        },
+        .None => (),
+    }
+    match opts.jsonl_path.clone() {
+        .Some(path) => scan_write_initial(path, [])?,
+        .None => (),
+    }
+}
+
+fn scan_missing_text(v: Option<str>) -> bool {
+    match v {
+        .Some(s) => std.text.trim(s).len == 0u64,
+        .None => true,
+    }
+}
+
+fn scan_count_error(mut c: ScanCounters, code: str, message: str) {
+    for i in 0..c.errors.len() {
+        if c.errors[i].code == code && c.errors[i].message == message {
+            c.errors[i].count += 1u64
+            return
+        }
+    }
+    c.errors.push(ScanErrorCount { code: code.clone(), message: message.clone(), count: 1u64 })
+}
+
+fn scan_count_format(mut c: ScanCounters, row: TagOk) {
+    for i in 0..c.formats.len() {
+        if c.formats[i].format == row.format && c.formats[i].version == row.version {
+            c.formats[i].count += 1u64
+            return
+        }
+    }
+    c.formats.push(ScanFormatCount { format: row.format.clone(), version: row.version.clone(), count: 1u64 })
+}
+
+fn scan_count_ok(mut c: ScanCounters, row: TagOk) {
+    c.scanned_ok += 1u64
+    scan_count_format(mut c, row)
+    let artist_missing: bool = scan_missing_text(row.fields.artist)
+    let title_missing: bool = scan_missing_text(row.fields.title)
+    let year_missing: bool = scan_missing_text(row.fields.year)
+    let genre_absent: bool = scan_missing_text(row.fields.genre)
+    let genre_placeholder: bool = match row.fields.genre {
+        .Some(g) => placeholder_genre_value(g),
+        .None => false,
+    }
+    if artist_missing { c.missing.artist += 1u64 }
+    if title_missing { c.missing.title += 1u64 }
+    if artist_missing && title_missing { c.missing.both_artist_title += 1u64 }
+    if genre_absent || genre_placeholder { c.missing.genre += 1u64 }
+    if genre_placeholder { c.missing.placeholder_genre += 1u64 }
+    if year_missing { c.missing.year += 1u64 }
+}
+
+fn scan_row_missing(row: TagOk) -> bool {
+    let genre_placeholder: bool = match row.fields.genre {
+        .Some(g) => placeholder_genre_value(g),
+        .None => false,
+    }
+    scan_missing_text(row.fields.artist) || scan_missing_text(row.fields.title)
+        || scan_missing_text(row.fields.year) || scan_missing_text(row.fields.genre) || genre_placeholder
+}
+
+fn scan_size_text(size: u64) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, size)
+    out
+}
+
+fn scan_csv_success_row(path: str, rel: str, filename: str, ext: str, size: u64, row: TagOk) -> str {
+    let cols: Vec<str> = []
+    cols.push(path.clone())
+    cols.push(rel.clone())
+    cols.push(scan_subfolder(rel))
+    cols.push(filename.clone())
+    cols.push(ext.clone())
+    cols.push(scan_size_text(size))
+    cols.push("true")
+    cols.push(row.format.clone())
+    cols.push(scan_opt_text(row.version))
+    cols.push(scan_opt_bool_text(row.id3v1))
+    cols.push(scan_opt_text(row.fields.artist))
+    cols.push(scan_opt_text(row.fields.title))
+    cols.push(scan_opt_text(row.fields.album))
+    cols.push(scan_opt_text(row.fields.album_artist))
+    cols.push(scan_opt_text(row.fields.composer))
+    cols.push(scan_opt_text(row.fields.genre))
+    cols.push(scan_opt_text(row.fields.year))
+    cols.push(scan_opt_text(row.fields.date))
+    cols.push(scan_opt_u64_text(row.fields.track_number))
+    cols.push(scan_opt_u64_text(row.fields.track_total))
+    cols.push(scan_opt_u64_text(row.fields.disc_number))
+    cols.push(scan_opt_u64_text(row.fields.disc_total))
+    cols.push(scan_flatten_comment(scan_opt_text(row.fields.comment)))
+    cols.push(scan_size_text(row.pictures.len()))
+    cols.push(scan_join_notes(row.unsupported))
+    cols.push(scan_join_notes(row.warnings))
+    cols.push("")
+    cols.push("")
+    scan_csv_line(cols)
+}
+
+fn scan_csv_error_row(path: str, rel: str, filename: str, ext: str, size: u64, code: str, message: str) -> str {
+    let cols: Vec<str> = []
+    cols.push(path.clone())
+    cols.push(rel.clone())
+    cols.push(scan_subfolder(rel))
+    cols.push(filename.clone())
+    cols.push(ext.clone())
+    cols.push(scan_size_text(size))
+    cols.push("false")
+    for _ in 0..19u64 { cols.push("") }
+    cols.push(code.clone())
+    cols.push(message.clone())
+    scan_csv_line(cols)
+}
+
+fn scan_write_outputs(opts: ScanOptions, csv_line: str, json_line: str) -> bool needs { std.sys.Fs } fails { AppError } {
+    let wrote: bool = false
+    match opts.csv_path.clone() {
+        .Some(path) => {
+            scan_append_text(path, csv_line)?
+            wrote = true
+        },
+        .None => (),
+    }
+    match opts.jsonl_path.clone() {
+        .Some(path) => {
+            scan_append_text(path, json_line)?
+            wrote = true
+        },
+        .None => (),
+    }
+    wrote
+}
+
+fn scan_json_line<T: std.Json>(x: T) -> str {
+    let s: str = std.json.encode<T>(x)
+    s.push("\n")
+    s
+}
+
+fn scan_file_size(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+}
+
+fn scan_inspect_supported(path: str) -> TagOk needs { std.sys.Fs } fails { AppError } {
+    let data: Vec<u8> = fs_read_tag_metadata(path)?
+    inspect_bytes(path, data, "scan")?
+}
+
+fn scan_progress_line(done: u64, total: u64, ok: u64, failed: u64) -> str {
+    let s: str = "scan progress: "
+    std.text.push_u64(mut s, done)
+    s.push("/")
+    std.text.push_u64(mut s, total)
+    s.push(" files (")
+    std.text.push_u64(mut s, ok)
+    s.push(" ok, ")
+    std.text.push_u64(mut s, failed)
+    s.push(" failed)")
+    s
+}
+
+/// Runs a whole-library inventory scan. Output inventory rows are appended as
+/// each file is processed; only small aggregate counters survive the loop.
+pub fn scan_library(opts: ScanOptions) -> ScanSummary needs { std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    scan_prepare_outputs(opts)?
+    let paths: Vec<str> = []
+    scan_collect_dir(opts.root.clone(), opts.recursive, opts.all_audio, opts.limit, mut paths, 0u64)?
+    let c: ScanCounters = ScanCounters {}
+    c.total_files = paths.len()
+    for pi in 0..paths.len() {
+        let path: str = paths[pi].clone()
+        let filename: str = path_file_name(path.clone())
+        let ext: str = scan_extension(filename.clone())
+        let rel: str = scan_rel_path(opts.root.clone(), path.clone())
+        let size: u64 = scan_file_size(path.clone())
+        if scan_supported_container(filename.clone()) {
+            let inspected = try scan_inspect_supported(path.clone())
+            match move inspected {
+                .Ok(row) => {
+                    scan_count_ok(mut c, row)
+                    let include: bool = !opts.missing_only || scan_row_missing(row)
+                    if include {
+                        let csv_line: str = scan_csv_success_row(path.clone(), rel.clone(), filename.clone(), ext.clone(), size, row)
+                        let json_line: str = scan_json_line<TagOk>(row)
+                        if scan_write_outputs(opts, csv_line, json_line)? { c.written_rows += 1u64 }
+                    }
+                },
+                .Err(e) => {
+                    c.failed += 1u64
+                    scan_count_error(mut c, e.code.clone(), e.message.clone())
+                    if !opts.missing_only {
+                        let csv_line: str = scan_csv_error_row(path.clone(), rel.clone(), filename.clone(), ext.clone(), size, e.code.clone(), e.message.clone())
+                        let out: ErrOut = ErrOut { ok: false, command: "scan", file: .Some(path.clone()), error: ErrorBody { code: e.code.clone(), message: e.message.clone() } }
+                        let json_line: str = scan_json_line<ErrOut>(out)
+                        if scan_write_outputs(opts, csv_line, json_line)? { c.written_rows += 1u64 }
+                    }
+                },
+            }
+        } else {
+            let code: str = "unsupported"
+            let message: str = "unsupported audio container"
+            c.failed += 1u64
+            scan_count_error(mut c, code.clone(), message.clone())
+            if !opts.missing_only {
+                let csv_line: str = scan_csv_error_row(path.clone(), rel.clone(), filename.clone(), ext.clone(), size, code.clone(), message.clone())
+                let out: ErrOut = ErrOut { ok: false, command: "scan", file: .Some(path.clone()), error: ErrorBody { code, message } }
+                let json_line: str = scan_json_line<ErrOut>(out)
+                if scan_write_outputs(opts, csv_line, json_line)? { c.written_rows += 1u64 }
+            }
+        }
+        let done: u64 = pi + 1u64
+        if opts.progress && done % 1000u64 == 0u64 {
+            std.sys.Stdio.eprintln(scan_progress_line(done, paths.len(), c.scanned_ok, c.failed))
+        }
+    }
+    if opts.progress && paths.len() % 1000u64 != 0u64 {
+        std.sys.Stdio.eprintln(scan_progress_line(paths.len(), paths.len(), c.scanned_ok, c.failed))
+    }
+    ScanSummary {
+        ok: true,
+        command: "scan",
+        root: opts.root.clone(),
+        total_files: c.total_files,
+        scanned_ok: c.scanned_ok,
+        failed: c.failed,
+        written_rows: c.written_rows,
+        formats: c.formats,
+        missing: c.missing,
+        errors: c.errors,
+        csv: opts.csv_path.clone(),
+        jsonl: opts.jsonl_path.clone(),
+    }
+}

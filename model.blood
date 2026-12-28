@@ -325,6 +325,53 @@ pub struct BatchOk {
     pub dry_run: bool = false,
 }
 
+/// One successful-format bucket in a scan summary.
+@derive(std.Json)
+pub struct ScanFormatCount {
+    pub format: str,
+    pub version: Option<str> = .None,
+    pub count: u64,
+}
+
+/// Missing-field counters for successfully parsed files in a scan summary.
+/// Genre counts placeholder/spam values as missing; `placeholder_genre` is the
+/// placeholder subset of that count.
+@derive(std.Json)
+pub struct ScanMissing {
+    pub artist: u64 = 0,
+    pub title: u64 = 0,
+    pub both_artist_title: u64 = 0,
+    pub genre: u64 = 0,
+    pub placeholder_genre: u64 = 0,
+    pub year: u64 = 0,
+}
+
+/// One aggregated scan error bucket.
+@derive(std.Json)
+pub struct ScanErrorCount {
+    pub code: str,
+    pub message: str,
+    pub count: u64,
+}
+
+/// Successful scan summary envelope. Individual file failures are represented
+/// in `failed` and `errors`, not by failing the whole scan.
+@derive(std.Json)
+pub struct ScanSummary {
+    pub ok: bool,
+    pub command: str,
+    pub root: str,
+    pub total_files: u64,
+    pub scanned_ok: u64,
+    pub failed: u64,
+    pub written_rows: u64,
+    pub formats: Vec<ScanFormatCount>,
+    pub missing: ScanMissing,
+    pub errors: Vec<ScanErrorCount>,
+    pub csv: Option<str> = .None,
+    pub jsonl: Option<str> = .None,
+}
+
 /// JSON error body.
 @derive(std.Json)
 pub struct ErrorBody {

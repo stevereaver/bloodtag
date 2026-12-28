@@ -40,6 +40,7 @@ developed against `blood` 0.0.24 on Windows x86_64; the package entry point is
 | :---- | :---- |
 | [get](commands/get.md) | Parse and report metadata without modifying. |
 | [validate](commands/validate.md) | Same parse as `get`; intended as an agent preflight check. |
+| [scan](commands/scan.md) | Walk a directory tree, stream CSV/JSONL inventory rows, summarize formats/missing fields/errors. |
 | [set](commands/set.md) | Apply a JSON patch from stdin; backup, atomic write, verify. |
 | [batch](commands/batch.md) | Apply many operations from a manifest; validate-all before write. |
 | [discogs](commands/discogs.md) | Fill empty fields from a Discogs release match. |

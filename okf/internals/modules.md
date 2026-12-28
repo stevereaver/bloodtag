@@ -16,6 +16,7 @@ sources:
 | File | Responsibility |
 | :---- | :---- |
 | [main.blood](../../main.blood) | CLI dispatch, JSON envelopes, safe-write pipeline, batch orchestration. |
+| [scan.blood](../../scan.blood) | Recursive directory inventory, audio extension filtering, streaming CSV/JSONL writers, aggregate scan counters. |
 | [discogs.blood](../../discogs.blood) | Discogs API client, rate gate, DJ/ripper title cleanup, filtered fallback search ladder, candidate scoring/ranking, release matching, empty-field patch building. |
 | [siblings.blood](../../siblings.blood) | Filename-first same-directory/recursive sibling discovery, title specificity/cover-song guards, normalized artist consensus, batch sibling indexes, and last-resort filename hint parsing. |
 | [acoustid.blood](../../acoustid.blood) | fpcalc fingerprinting, AcoustID multi-recording ranking/conflict detection, MusicBrainz → Discogs release resolution. |

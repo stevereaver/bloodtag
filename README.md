@@ -23,6 +23,8 @@ BLOOD_CC="C:\path\to\llvm\bin\clang.exe" blood build
 ```
 bloodtag get FILE
 bloodtag validate FILE
+bloodtag scan DIR [--no-recursive] [--all-audio] [--missing-only]
+                  [--csv FILE] [--jsonl FILE] [--limit N] [--progress]
 bloodtag set FILE [--dry-run] [--force] [--no-backup]
 bloodtag batch MANIFEST
 bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
@@ -34,9 +36,51 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
 
 - `get` — parse the file and return canonical fields, raw metadata summary, unsupported frames/fields, warnings, format/version, and ID3v1 presence.
 - `validate` — same parse/validation as `get` without modifying anything; intended as an agent preflight check.
+- `scan` - recursively inventory a directory tree in one process, stream optional CSV/JSONL rows, and return aggregate format/missing/error counts.
 - `set` — read a JSON patch object from stdin, apply it, write safely, re-parse and verify, and return the resulting metadata.
 - `batch` — read a manifest JSON file describing multiple `set` operations; all operations are validated before any write.
 - `discogs` � look the file up on the Discogs API, score candidate releases, and fill *empty* canonical fields from the best match (see below). Optional `--acoustid` runs an `fpcalc`/AcoustID fingerprint preflight first; `--recognizer-cmd` adds a secondary audio-recognizer fallback; `--sibling-hints` can cautiously infer a missing artist from same-title tagged siblings (`--sibling-dir` adds recursive reference roots); `--filename-hints` is an even lower-priority opt-in `Artist - Title` filename seed; `--discogs-genre`/`--discogs-style`/`--discogs-year` narrow searches for genre-specific crates; `--release-id` pins a release directly.
+
+## Directory scanning
+
+`bloodtag scan DIR` inventories `.mp3` and `.flac` files (case-insensitive) without spawning per-file processes. It uses the same positioned metadata reads as `get`/`validate`, so large audio files are not loaded merely because their total size exceeds 512 MiB; only metadata header/block bytes are bounded.
+
+```sh
+bloodtag scan E:\Music --csv library.csv --jsonl library.jsonl --progress
+bloodtag scan E:\Music --missing-only --csv missing.csv
+bloodtag scan E:\Music --all-audio --limit 1000
+```
+
+- `--no-recursive` inspects only immediate children.
+- `--all-audio` also inventories `.m4a`, `.wav`, `.aif`, `.aiff`, `.wma`, `.ogg`, `.opus`, and `.aac` as unsupported-container rows.
+- `--missing-only` writes inventory rows only for successfully parsed files missing artist, title, year, or genre. Placeholder/spam genres such as `Other`, `Unknown`, `None`, and URL/domain values count as missing. Per-file failures are excluded from the inventory files but remain in summary counters.
+- `--limit N` stops after N candidate audio files, useful for sampling.
+- `--progress` writes periodic progress to stderr. Stdout remains exactly one JSON object.
+
+The scan exits 0 after a completed tree scan even when individual files are corrupt or unsupported; those failures are aggregated in `failed` and `errors`. Bad arguments exit 2. An unreadable root or unwritable `--csv`/`--jsonl` destination exits 1.
+
+Summary shape:
+
+```json
+{
+  "ok": true, "command": "scan", "root": "E:\\Music",
+  "total_files": 52492, "scanned_ok": 49377, "failed": 3115,
+  "written_rows": 49377,
+  "formats": [{ "format": "mp3", "version": "2.3", "count": 37221 }],
+  "missing": { "artist": 2087, "title": 1860, "both_artist_title": 1696,
+               "genre": 4020, "placeholder_genre": 1720, "year": 7862 },
+  "errors": [{ "code": "unsupported", "message": "...", "count": 979 }],
+  "csv": "library.csv", "jsonl": "library.jsonl"
+}
+```
+
+CSV output is UTF-8 with a BOM for Excel and uses RFC 4180 quoting. Columns are:
+
+```text
+full_path,rel_path,subfolder,filename,ext,size_bytes,ok,format,version,id3v1,artist,title,album,album_artist,composer,genre,year,date,track_number,track_total,disc_number,disc_total,comment,pictures_count,unsupported,warnings,error_code,error_message
+```
+
+Rows are appended incrementally rather than buffering the library's tag objects in memory. JSONL output is one compact `TagOk` or error object per scanned file.
 
 ## JSON contract
 
@@ -216,6 +260,7 @@ Failure:
 ## Layout
 
 - `main.blood` — CLI dispatch, JSON envelopes, safe-write pipeline, batch orchestration
+- `scan.blood` - recursive directory inventory, filtering, streaming CSV/JSONL writers, aggregate scan counters
 - `discogs.blood` — Discogs API client, rate gate, candidate scoring/ranking, release matching, empty-field patch building
 - `acoustid.blood` — fpcalc fingerprinting, AcoustID recording ranking/conflict detection, MusicBrainz-to-Discogs release resolution
 - `recognizer.blood` — pluggable external recognizer process hook and stdout JSON parsing

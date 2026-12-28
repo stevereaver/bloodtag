@@ -93,6 +93,9 @@ fn read_flac_metadata(fd: std.os.Fd, size: u64, probe: Vec<u8>) -> Vec<u8> needs
         if blen > size - pos {
             fail AppError { code: "malformed", message: "FLAC metadata block exceeds file" }
         }
+        if out.len() + blen > MAX_INPUT {
+            fail AppError { code: "too_large", message: "metadata exceeds size limit" }
+        }
         let body: Vec<u8> = fs_read_exact_range(fd, pos, blen)?
         out.push_bytes(body)
         pos += blen
@@ -127,6 +130,9 @@ fn read_mp3_metadata(fd: std.os.Fd, size: u64, probe: Vec<u8>) -> Vec<u8> needs 
             if audio_start > size {
                 fail AppError { code: "malformed", message: "ID3v2 tag exceeds file" }
             }
+            if audio_start > MAX_INPUT {
+                fail AppError { code: "too_large", message: "metadata exceeds size limit" }
+            }
             if tail.len() > 0u64 && audio_start > size - 128u64 {
                 fail AppError { code: "malformed", message: "ID3v2 tag exceeds file" }
             }
@@ -148,9 +154,6 @@ fn fs_read_tag_metadata(path: str) -> Vec<u8> needs { std.sys.Fs } fails { AppEr
     let fd = fs_open_read(path)?
     defer std.sys.Fs.close_quiet(move fd)
     let size: u64 = fs_fd_size(fd)?
-    if size > MAX_INPUT {
-        fail AppError { code: "too_large", message: "input file exceeds size limit" }
-    }
     let probe_len: u64 = if size < 16u64 { size } else { 16u64 }
     let probe: Vec<u8> = fs_read_exact_range(fd, 0u64, probe_len)?
     let is_flac: bool = probe.len() >= 4u64 && probe[0u64] == 102u8 && probe[1u64] == 76u8 && probe[2u64] == 97u8 && probe[3u64] == 67u8
@@ -358,6 +361,14 @@ fn cmd_inspect(file: str, command: str) -> u8 needs { std.sys.Fs, std.sys.Stdio 
         e => return emit_error(command, .Some(file.clone()), e.code.clone(), e.message.clone()),
     }
     try { emit_json(resp)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+}
+
+fn cmd_scan(opts: ScanOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root: str = opts.root.clone()
+    let summary: ScanSummary = try { scan_library(opts)? } catch {
+        e => return emit_error("scan", .Some(root.clone()), e.code.clone(), e.message.clone()),
+    }
+    try { emit_json(summary)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
 }
 
 /// Mirrors parser date/year derivation so post-write verification compares like with like.
@@ -1207,8 +1218,11 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
 }
 
 fn usage_text() -> str {
-    let s: str = "usage: bloodtag <get|set|validate|batch|discogs> [options] <file>"
+    let s: str = "usage: bloodtag <get|set|validate|scan|batch|discogs> [options] <file>"
     s.push("\n  get FILE | validate FILE                        inspect tags (JSON on stdout)")
+    s.push("\n  scan DIR [--no-recursive] [--all-audio] [--missing-only]")
+    s.push("\n      [--csv FILE] [--jsonl FILE] [--limit N] [--progress]")
+    s.push("\n                                                 inventory a directory tree (JSON summary on stdout)")
     s.push("\n  set FILE [--dry-run] [--force] [--no-backup]   patch from JSON on stdin")
     s.push("\n  batch MANIFEST                                 apply manifest operations")
     s.push("\n  discogs FILE [--token T] [--interval-ms N] [--release-id ID]")
@@ -1294,6 +1308,80 @@ pub fn main() -> u8 {
                 .None => return usage(),
             }
             return cmd_set(file, dry, force, no_backup)
+        }
+        if command == "scan" {
+            let root: Option<str> = .None
+            let recursive: bool = true
+            let all_audio: bool = false
+            let missing_only: bool = false
+            let csv_path: Option<str> = .None
+            let jsonl_path: Option<str> = .None
+            let limit: Option<u64> = .None
+            let progress: bool = false
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a: str = args[i].clone()
+                if a == "--no-recursive" {
+                    recursive = false
+                    i += 1u64
+                } else if a == "--all-audio" {
+                    all_audio = true
+                    i += 1u64
+                } else if a == "--missing-only" {
+                    missing_only = true
+                    i += 1u64
+                } else if a == "--progress" {
+                    progress = true
+                    i += 1u64
+                } else if a == "--csv" {
+                    if i + 1u64 >= args.len() {
+                        return emit_error("scan", root.clone(), "bad_request", "--csv requires a value")
+                    }
+                    csv_path = .Some(args[i + 1u64].clone())
+                    i += 2u64
+                } else if a == "--jsonl" {
+                    if i + 1u64 >= args.len() {
+                        return emit_error("scan", root.clone(), "bad_request", "--jsonl requires a value")
+                    }
+                    jsonl_path = .Some(args[i + 1u64].clone())
+                    i += 2u64
+                } else if a == "--limit" {
+                    if i + 1u64 >= args.len() {
+                        return emit_error("scan", root.clone(), "bad_request", "--limit requires a value")
+                    }
+                    limit = try {
+                        .Some(std.num.parse_u64(args[i + 1u64])?)
+                    } catch {
+                        std.Malformed { .. } => return emit_error("scan", root.clone(), "bad_request", "--limit must be a number"),
+                        std.Overflow { .. } => return emit_error("scan", root.clone(), "bad_request", "--limit must be a number"),
+                    }
+                    i += 2u64
+                } else if a.starts_with("--") {
+                    return emit_error("scan", root.clone(), "bad_request", "unknown option")
+                } else {
+                    match root {
+                        .Some(_) => return emit_error("scan", root.clone(), "bad_request", "unexpected argument"),
+                        .None => {
+                            root = .Some(a)
+                            i += 1u64
+                        },
+                    }
+                }
+            }
+            let root_text: str = match root {
+                .Some(f) => f,
+                .None => return usage(),
+            }
+            return cmd_scan(ScanOptions {
+                root: root_text,
+                recursive,
+                all_audio,
+                missing_only,
+                csv_path,
+                jsonl_path,
+                limit,
+                progress,
+            })
         }
         if command == "batch" {
             if args.len() < 2u64 { return usage() }

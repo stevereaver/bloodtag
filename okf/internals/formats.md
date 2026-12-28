@@ -47,6 +47,14 @@ sources:
   and `DATE` values of `"0"`/`"0000"` are treated as unset with the same
   four-digit non-zero year roundtrip rule as MP3.
 
+# Read pipeline
+
+Read-only inspection (`get`, `validate`, and `scan`) uses positioned reads for
+only the metadata-bearing regions: the FLAC metadata chain, or the MP3 leading
+probe/ID3v2 tag plus the ID3v1 tail. Total audio file size therefore does not
+trigger the 512 MiB input cap; the cap applies to metadata bytes actually read.
+Full reads remain in effect for mutation/discogs duration paths that need them.
+
 # Write pipeline
 
 1. Sibling backup `<file>.bloodtag-backup` (then `-1`, `-2`, … if it exists)

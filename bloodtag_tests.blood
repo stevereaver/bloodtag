@@ -2118,3 +2118,209 @@ test "cross-directory sibling guards covers and artist conflicts" {
         assert out2.warnings[0].contains("sibling_hint: conflicting sibling artists (")
     }
 }
+
+fn scan_comm_body(text: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push(3u8)
+    body.push_bytes(b"eng")
+    body.push(0u8)
+    body.push_bytes(std.bytes.of_str(text))
+    body
+}
+
+fn scan_frame_body(id: str, body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(id))
+    push_ss(mut out, body.len())
+    out.push(0u8)
+    out.push(0u8)
+    out.push_bytes(body)
+    out
+}
+
+fn scan_complete_mp3_fixture(title: str, artist: str, genre: str, year: str, comment: str) -> Vec<u8> {
+    let tag: Vec<u8> = []
+    tag.push_bytes(frame("TIT2", title))
+    tag.push_bytes(frame("TPE1", artist))
+    tag.push_bytes(frame("TCON", genre))
+    tag.push_bytes(frame("TDRC", year))
+    tag.push_bytes(scan_frame_body("COMM", scan_comm_body(comment)))
+    let out: Vec<u8> = []
+    out.push_bytes(b"ID3")
+    out.push(4u8)
+    out.push(0u8)
+    out.push(0u8)
+    push_ss(mut out, tag.len())
+    out.push_bytes(tag)
+    out.push_bytes(b"\xff\xfb\x90\x64AUDIO-DATA")
+    out
+}
+
+fn scan_write_tree(complete_title: str, comment: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/scanroot/nested/deeper")?
+    std.sys.Fs.make_dir_all("/scanroot/$$RECYCLE.BIN")?
+    std.sys.Fs.make_dir_all("/scanroot/.git")?
+    std.sys.Fs.make_dir_all("/scanroot/System Volume Information")?
+    std.sys.Fs.write("/scanroot/complete.mp3", scan_complete_mp3_fixture(complete_title, "Artisté", "Rock", "1994", comment))?
+    std.sys.Fs.write("/scanroot/corrupt.mp3", b"not-audio")?
+    std.sys.Fs.write("/scanroot/unsupported.m4a", b"0000")?
+    std.sys.Fs.write("/scanroot/nested/v23.MP3", mp3_v23_fixture("1993", "Other"))?
+    std.sys.Fs.write("/scanroot/nested/flac.flac", flac_fixture())?
+    std.sys.Fs.write("/scanroot/nested/deeper/v22.mp3", mp3_v22_fixture())?
+    std.sys.Fs.write("/scanroot/nested/deeper/tagless.mp3", untagged_mp3_fixture())?
+    std.sys.Fs.write("/scanroot/$$RECYCLE.BIN/skipped.mp3", mp3_fixture())?
+    std.sys.Fs.write("/scanroot/.git/skipped.mp3", mp3_fixture())?
+    std.sys.Fs.write("/scanroot/System Volume Information/skipped.mp3", mp3_fixture())?
+}
+
+fn scan_test_options(root: str) -> ScanOptions {
+    ScanOptions {
+        root: root.clone(),
+        recursive: true,
+        all_audio: false,
+        missing_only: false,
+        csv_path: .None,
+        jsonl_path: .None,
+        limit: .None,
+        progress: false,
+    }
+}
+
+fn scan_format_count(summary: ScanSummary, format: str, version: Option<str>) -> u64 {
+    for i in 0..summary.formats.len() {
+        if summary.formats[i].format == format && summary.formats[i].version == version {
+            return summary.formats[i].count
+        }
+    }
+    0u64
+}
+
+test "scan walks recursively, skips system directories, and summarizes formats and missing fields" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        scan_write_tree("Complete Song", "complete comment")?
+        let summary: ScanSummary = scan_library(scan_test_options("/scanroot"))?
+        assert summary.ok
+        assert summary.command == "scan"
+        assert summary.root == "/scanroot"
+        assert summary.total_files == 6u64
+        assert summary.scanned_ok == 5u64
+        assert summary.failed == 1u64
+        assert summary.written_rows == 0u64
+        assert scan_format_count(summary, "mp3", .Some("2.2")) == 1u64
+        assert scan_format_count(summary, "mp3", .Some("2.3")) == 1u64
+        assert scan_format_count(summary, "mp3", .Some("2.4")) == 1u64
+        assert scan_format_count(summary, "mp3", .None) == 1u64
+        assert scan_format_count(summary, "flac", .None) == 1u64
+        assert summary.missing.artist == 2u64
+        assert summary.missing.title == 1u64
+        assert summary.missing.both_artist_title == 1u64
+        assert summary.missing.genre == 4u64
+        assert summary.missing.placeholder_genre == 1u64
+        assert summary.missing.year == 2u64
+        assert summary.errors.len() == 1u64
+        assert summary.errors[0].code == "unsupported"
+        assert summary.errors[0].count == 1u64
+    }
+}
+
+test "scan no-recursive all-audio and limit control candidate selection" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        scan_write_tree("Complete Song", "complete comment")?
+        let flat_opts: ScanOptions = scan_test_options("/scanroot")
+        flat_opts.recursive = false
+        let flat: ScanSummary = scan_library(flat_opts)?
+        assert flat.total_files == 2u64
+        assert flat.scanned_ok == 1u64
+        assert flat.failed == 1u64
+
+        let all_opts: ScanOptions = scan_test_options("/scanroot")
+        all_opts.all_audio = true
+        let all: ScanSummary = scan_library(all_opts)?
+        assert all.total_files == 7u64
+        assert all.scanned_ok == 5u64
+        assert all.failed == 2u64
+        assert all.errors.len() == 2u64
+
+        let limit_opts: ScanOptions = scan_test_options("/scanroot")
+        limit_opts.limit = .Some(3u64)
+        let limited: ScanSummary = scan_library(limit_opts)?
+        assert limited.total_files == 3u64
+        assert limited.scanned_ok + limited.failed == 3u64
+    }
+}
+
+test "scan missing-only writes only successful rows with missing canonical metadata" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        scan_write_tree("Complete Song", "complete comment")?
+        let opts: ScanOptions = scan_test_options("/scanroot")
+        opts.missing_only = true
+        opts.csv_path = .Some("/missing.csv")
+        let summary: ScanSummary = scan_library(opts)?
+        assert summary.total_files == 6u64
+        assert summary.scanned_ok == 5u64
+        assert summary.failed == 1u64
+        assert summary.written_rows == 4u64
+        let csv: str = std.sys.Fs.read_text("/missing.csv")?
+        let lines: Vec<str> = csv.lines()
+        assert lines.len() == 5u64
+        assert !csv.contains("/scanroot/complete.mp3")
+        assert !csv.contains("/scanroot/corrupt.mp3")
+        assert csv.contains("/scanroot/nested/v23.MP3")
+    }
+}
+
+test "scan csv uses BOM and RFC 4180 escaping and jsonl emits valid row objects" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        scan_write_tree("Comma, \"Quote\" é", "one\r\ntwo")?
+        let opts: ScanOptions = scan_test_options("/scanroot")
+        opts.csv_path = .Some("/inventory.csv")
+        opts.jsonl_path = .Some("/inventory.jsonl")
+        let summary: ScanSummary = scan_library(opts)?
+        assert summary.written_rows == 6u64
+        assert summary.csv == .Some("/inventory.csv")
+        assert summary.jsonl == .Some("/inventory.jsonl")
+
+        let csv_bytes: Vec<u8> = std.sys.Fs.read("/inventory.csv")?
+        assert csv_bytes.len() > 3u64
+        assert csv_bytes[0u64] == 239u8
+        assert csv_bytes[1u64] == 187u8
+        assert csv_bytes[2u64] == 191u8
+        let csv: str = std.sys.Fs.read_text("/inventory.csv")?
+        let lines: Vec<str> = csv.lines()
+        assert lines.len() == 7u64
+        assert lines[0u64].contains("full_path,rel_path,subfolder")
+        assert csv.contains("\"Comma, \"\"Quote\"\" é\"")
+        assert csv.contains("one  two")
+        for i in 0..lines.len() {
+            if lines[i].starts_with("/scanroot/corrupt.mp3") {
+                assert lines[i].split(",").len() == 28u64
+            }
+        }
+
+        let jsonl: str = std.sys.Fs.read_text("/inventory.jsonl")?
+        let rows: Vec<str> = jsonl.lines()
+        assert rows.len() == 6u64
+        for i in 0..rows.len() {
+            let line: str = rows[i].clone()
+            if line.contains("\"ok\":true") {
+                let row: TagOk = std.json.decode_bytes<TagOk>(std.bytes.of_str(line).view_of())?
+                assert row.command == "scan"
+            } else {
+                let row: ErrOut = std.json.decode_bytes<ErrOut>(std.bytes.of_str(line).view_of())?
+                assert row.command == "scan"
+                assert row.error.code.len > 0u64
+            }
+        }
+    }
+}
+
+test "scan csv escaping quotes CR LF commas and embedded quotes" {
+    assert scan_csv_escape("plain") == "plain"
+    assert scan_csv_escape("a,b") == "\"a,b\""
+    assert scan_csv_escape("a\"b") == "\"a\"\"b\""
+    assert scan_csv_escape("a\nb") == "\"a\nb\""
+    assert scan_csv_escape("a\rb") == "\"a\rb\""
+    assert scan_flatten_comment("a\r\nb\nc") == "a  b c"
+    assert scan_rel_path("C:\\", "C:\\song.mp3") == "song.mp3"
+    assert scan_rel_path("root/", "root/nested/song.mp3") == "nested/song.mp3"
+}
