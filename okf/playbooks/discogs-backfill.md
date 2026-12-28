@@ -27,9 +27,11 @@ generate a personal access token) rather than guessing.
 - Search uses `album_artist`/`artist` plus `album` when present; otherwise
   `artist` plus `track` (title). Discovery cascades through a rate-gated
   fallback ladder: structured base-title search (trailing mix/version suffix
-  removed only for the query), albumless 12-inch `release_title=<base title>`
-  search, then free-text `q=` searches with and without the mix. It stops when
-  a pass has a real tracklist match with non-low confidence.
+  removed only for the query), then — when that pass is weak, including when an
+  unofficial scene/Beatport pack `album` misses — albumless `artist + track`
+  and 12-inch `release_title=<base title>` searches, then free-text `q=`
+  searches with and without the mix. It stops when a pass has a real tracklist
+  match with non-low confidence.
 - `/database/search` hits are scored on artist alignment (exact normalized
   match beats substring/token containment; unrelated artists are dropped when a
   known artist is queried in a structured pass), then the top candidates (up to
@@ -44,8 +46,9 @@ generate a personal access token) rather than guessing.
 - Before search/matching, DJ and ripper title noise is normalized internally:
   BPM + Camelot prefixes (`150 - 3A -`, `130 5A`), numeric/vinyl positions
   (`031_`, `208 -`, `08-`, `A1 -`, `B02-`), trailing audio extensions,
-  duplicate `(1)` markers, unknown-mix markers, domain tags, and bracketed
-  ripper stamps are removed. Musical descriptors such as `(Extended Mix)`,
+  duplicate `(1)` markers, unknown-mix markers, parenthesized or bare trailing
+  domain/URL spam (for example `(0daymusic.org)`, ` www.0dayrelease.com`, or
+  `.0dayrelease.com`), and bracketed ripper stamps are removed. Musical descriptors such as `(Extended Mix)`,
   `(Vocal Version)`, `(Club Mix)`, and `(Fly Version)` remain available for
   mix-aware scoring. This does not overwrite a non-placeholder title tag.
 - `--discogs-genre`, `--discogs-style`, and `--discogs-year` (or batch
@@ -58,7 +61,10 @@ generate a personal access token) rather than guessing.
 - Unless `--dry-run`/`--force`, a `track: null` match (with a known title) or
   `confidence_level: "low"` fails with `code: "unsafe"` (exit 3). A direct
   `source: "recognizer"` result with confidence >=0.80 and artist+title is
-  exempt from the `track: null` guard because there is no Discogs release. A generic
+  exempt from the `track: null` guard because there is no Discogs release. A
+  confident non-conflicting `source: "acoustid"` artist/title hit has the same
+  exemption and carries `discogs: no matching release; using acoustid metadata`.
+  A generic
   `Track NN`/`audiotrack NN` title with no artist and no real AcoustID title is
   capped to low confidence, so coincidental tracks literally named `Track NN`
   cannot auto-write. When AcoustID supplies a real title, that title is used
@@ -70,7 +76,11 @@ generate a personal access token) rather than guessing.
   (`source: "acoustid"`). Non-compilation releasegroups are preferred. If only
   a compilation is linked, its pin/album do not seed Discogs, allowing the
   original single/album year to win; compilation metadata remains a
-  no-Discogs-hit fallback. If linked recordings disagree on both normalized
+  no-Discogs-hit fallback. `fpcalc` stdout is parsed before its exit status, so
+  valid fingerprint JSON is retained with a warning when Chromaprint exits
+  non-zero after a corrupt tail frame; no usable fingerprint is a non-fatal
+  AcoustID miss, while a missing/unspawnable binary still fails fast. If linked
+  recordings disagree on both normalized
   artist and normalized title, the cluster is treated as poisoned: the warning
   names the conflicting `Artist - Title` pairs, the MusicBrainz pin is skipped,
   confidence is capped low, and non-dry-run writes are unsafe unless forced.
@@ -104,9 +114,10 @@ generate a personal access token) rather than guessing.
 - **Empty fields only.** The lookup never overwrites existing values; in batch
   items the explicit `patch` is applied after the lookup fill, so the patch
   wins on conflicts. Placeholders count as empty for backfill: genre
-  `"Other"`/`"Unknown"`/`"None"` (case-insensitive), zero date/year
-  `"0"`/`"0000"`, generic CD-rip titles such as `Track 08`, and any title
-  still ending in `.mp3` or `.flac`.
+  `"Other"`/`"Unknown"`/`"None"` (case-insensitive), genre/album values with
+  URL/domain spam (`www.`, `http://`, `https://`, or common TLDs such as
+  `.com`/`.net`/`.org`), zero date/year `"0"`/`"0000"`, generic CD-rip titles
+  such as `Track 08`, and any title still ending in `.mp3` or `.flac`.
 - **Rate limit.** Calls are spaced ≥ `interval_ms` (default 1100 ms; Discogs
   allows 60 req/min). A successful file usually costs one search plus up to
   five release fetches; fallback passes can add rate-gated searches/fetches.

@@ -30,9 +30,11 @@ vinyl/12-inch singles:
 
 1. Structured search with trailing mix/version parentheses or brackets stripped
    from the search title (the full title, including the mix, is still used for
-   tracklist scoring).
-2. For albumless files, `release_title=<base title>` plus `artist` when known,
-   covering singles whose Discogs release title equals the track title.
+   tracklist scoring). With a non-empty album tag this is the album-constrained
+   search, so unofficial scene/Beatport pack names can miss the real single.
+2. When that pass is weak, retry as albumless with `artist + track=<base title>`
+   and then `release_title=<base title>` plus `artist` when known, covering
+   singles whose Discogs release title equals the track title.
 3. Free-text `q=<artist> <base title> <mix>` and then
    `q=<artist> <base title>` searches.
 
@@ -61,9 +63,11 @@ row matches), `artist`, `album_artist`, `album`, `date`/`year`, `genre` (from
 `styles`, fallback `genres`), `comment` (first label catno), and
 `track_number`/`track_total`/`disc_number`/`disc_total` from the matched
 tracklist position. For backfill purposes, placeholders count as empty:
-genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), zero date/year
-`"0"`/`"0000"`, and generic CD-rip titles such as `Track 08` or
-`audiotrack 17`, plus any title still ending in `.mp3` or `.flac`.
+genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), genre/album values
+containing URL/domain spam (`www.`, `http://`, `https://`, or common TLDs such
+as `.com`/`.net`/`.org`), zero date/year `"0"`/`"0000"`, and generic CD-rip
+titles such as `Track 08` or `audiotrack 17`, plus any title still ending in
+`.mp3` or `.flac`.
 
 A generic `Track NN` title without an artist or a real AcoustID title is not
 accepted as confident text evidence: the reported confidence is capped low and
@@ -79,7 +83,9 @@ cleans common DJ filename debris without overwriting a non-placeholder stored
 `130 5A ...`), leading track/vinyl positions (`031_`, `208 - `, `08-`,
 `A1 - `, `B02-`), trailing `.mp3`/`.flac` extensions, duplicate copy markers
 such as `(1)`, `(unknown mix)`/`(unknown)`, domain tags such as
-`(0daymusic.org)`, and bracketed ripper stamps. Musical mix/version
+`(0daymusic.org)`, bare trailing URL/domain spam after whitespace, `.`, or `_`
+(for example ` www.0dayrelease.com` or `.0dayrelease.com`), and bracketed
+ripper stamps. Musical mix/version
 descriptors such as `(Extended Mix)`, `(Vocal Version)`, `(Club Mix)`, and
 `(Fly Version)` are preserved for mix-aware tracklist scoring.
 
@@ -111,7 +117,10 @@ a match with `track: null` (when a title was provided) or
 `confidence_level: "low"` fails with `code: "unsafe"` (exit 3) rather than
 writing a bad match. A direct `source: "recognizer"` result backed by
 confidence >=0.80 and non-empty artist/title is exempt from the `track: null`
-part of that guard because there is no Discogs release to match. Generic rip
+part of that guard because there is no Discogs release to match. A confident,
+non-conflicting `source: "acoustid"` artist/title hit has the same exemption;
+it reports `discogs: no matching release; using acoustid metadata` instead of
+becoming unsafe merely because Discogs has no release. Generic rip
 titles are capped to low confidence when there is no artist or real AcoustID
 title behind them. `--dry-run` always returns the full match, candidates, and
 warnings for inspection.
@@ -132,8 +141,14 @@ bloodtag skips that compilation pin and leaves the album out of the Discogs
 seed so the original single/album pressing (and year) can be found; the
 compilation metadata is retained only as a fallback when Discogs finds
 nothing. With no Discogs match at all, empty fields may be filled from
-AcoustID metadata (`source: "acoustid"`). No confident AcoustID hit falls
-back to the text search with a warning. The API key comes from
+AcoustID metadata (`source: "acoustid"`); a confident non-conflicting direct
+fallback carries the non-fatal warning
+`discogs: no matching release; using acoustid metadata`. No confident AcoustID
+hit falls back to the text search with a warning. `fpcalc` stdout is parsed
+before its exit status: valid fingerprint JSON is accepted with a warning even
+when Chromaprint exits non-zero after a corrupt tail frame, and audio that
+yields no usable fingerprint is a non-fatal AcoustID miss. Only a missing or
+unspawnable `fpcalc` binary fails fast. The API key comes from
 `--acoustid-key`, `ACOUSTID_API_KEY`, or `"acoustid": { "api_key": ... }` in
 a batch manifest.
 

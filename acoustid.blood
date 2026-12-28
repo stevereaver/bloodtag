@@ -28,6 +28,9 @@ pub struct AidInfo {
     pub conflicting: bool = false,
     /// Human-readable conflict detail, including the conflicting "Artist - Title" pair.
     pub conflict_warning: str = "",
+    /// Minimum fingerprint score that admitted this hit. Carried so a later
+    /// no-Discogs fallback can distinguish confident hits from manually seeded metadata.
+    pub min_score: f64 = AID_DEFAULT_MIN_SCORE,
 }
 
 /// Outcome of an AcoustID preflight: the confident hit (if any) and the best
@@ -528,8 +531,51 @@ fn aid_post_json<T: std.Json>(mut gate: RateGate, url: str, body: str, ua: str) 
     aid_response_json<T>(resp)?
 }
 
-/// Runs `fpcalc -json <file>` and returns (duration seconds, fingerprint).
-fn run_fpcalc(fpcalc: str, file: str) -> (f64, str) needs { std.sys.Process } fails { AppError } {
+/// Non-fatal interpretation of one finished `fpcalc` invocation. Chromaprint
+/// can emit a complete fingerprint and then exit non-zero while decoding a
+/// corrupt tail frame, so stdout is always inspected before the exit status.
+pub struct FpcalcOutcome {
+    pub duration_s: f64,
+    pub fingerprint: str,
+    pub usable: bool,
+    pub warnings: Vec<str>,
+}
+
+/// Converts `fpcalc` stdout plus its zero/non-zero exit state into a usable
+/// fingerprint or a non-fatal miss. Spawn failure is handled by the caller;
+/// once the binary ran, decode/JSON problems only disable AcoustID evidence.
+pub fn fpcalc_output_outcome(stdout: str, exited_zero: bool) -> FpcalcOutcome {
+    let warnings: Vec<str> = []
+    let parsed: Option<FpcalcJson> = aid_parse_fpcalc(stdout)
+    match parsed {
+        .Some(j) => {
+            if j.fingerprint.len > 0u64 && j.duration > 0.0 {
+                if !exited_zero {
+                    warnings.push("acoustid: fpcalc exited non-zero after producing a fingerprint")
+                }
+                return FpcalcOutcome { duration_s: j.duration, fingerprint: j.fingerprint, usable: true, warnings }
+            }
+            if exited_zero {
+                warnings.push("acoustid: fpcalc produced no usable fingerprint or duration; continuing without acoustid")
+            } else {
+                warnings.push("acoustid: fpcalc exited non-zero without a usable fingerprint; continuing without acoustid")
+            }
+            FpcalcOutcome { duration_s: 0.0, fingerprint: "", usable: false, warnings }
+        },
+        .None => {
+            if exited_zero {
+                warnings.push("acoustid: fpcalc produced invalid JSON; continuing without acoustid")
+            } else {
+                warnings.push("acoustid: fpcalc exited non-zero without a usable fingerprint; continuing without acoustid")
+            }
+            FpcalcOutcome { duration_s: 0.0, fingerprint: "", usable: false, warnings }
+        },
+    }
+}
+
+/// Runs `fpcalc -json <file>`. A missing/unspawnable binary remains fatal;
+/// audio decode failures and malformed output are non-fatal AcoustID misses.
+fn run_fpcalc(fpcalc: str, file: str) -> FpcalcOutcome needs { std.sys.Process } fails { AppError } {
     let cmd: std.sys.Command = std.sys.command(fpcalc)
     std.sys.arg(mut cmd, "-json")
     std.sys.arg(mut cmd, file)
@@ -537,19 +583,8 @@ fn run_fpcalc(fpcalc: str, file: str) -> (f64, str) needs { std.sys.Process } fa
     let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
         std.sys.IoError { .. } => fail AppError { code: "io_error", message: "cannot run fpcalc" },
     }
-    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
-        fail AppError { code: "io_error", message: "fpcalc failed on the input file" }
-    }
-    let parsed: Option<FpcalcJson> = aid_parse_fpcalc(out.stdout)
-    match parsed {
-        .Some(j) => {
-            if j.fingerprint.len == 0u64 || j.duration <= 0.0 {
-                fail AppError { code: "bad_request", message: "fpcalc produced no usable fingerprint or duration" }
-            }
-            (j.duration, j.fingerprint)
-        },
-        .None => fail AppError { code: "io_error", message: "fpcalc produced invalid JSON" },
-    }
+    let exited_zero: bool = out.status is std.sys.Exit.Code { code: 0u8 }
+    fpcalc_output_outcome(out.stdout, exited_zero)
 }
 
 /// Resolves the fpcalc binary: an explicit path is used as-is; the default
@@ -614,7 +649,13 @@ pub fn aid_lookup(
     mut mgate: RateGate,
 ) -> AidReport needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { AppError } {
     let fp: str = resolve_fpcalc(fpcalc)?
-    let (duration_s, fingerprint): (f64, str) = run_fpcalc(fp, file)?
+    let fpout: FpcalcOutcome = run_fpcalc(fp, file)?
+    let duration_s: f64 = fpout.duration_s
+    let fingerprint: str = fpout.fingerprint.clone()
+    let warnings: Vec<str> = fpout.warnings.clone()
+    if !fpout.usable {
+        return AidReport { hit: .None, best_score: 0.0, conflicting: false, conflict_warning: "", warnings }
+    }
     // AcoustID v2 rejects fractional durations and has no `api_key` param:
     // `client` carries the application API key, sent in a POST form body.
     let dur_u: u64 = std.f64.round(duration_s).to_u64()
@@ -635,7 +676,6 @@ pub fn aid_lookup(
         aid_error(msg)?
     }
     let sel: AidSelection = aid_select_detailed(resp, min_score, duration_s, hint_artist, hint_title)
-    let warnings: Vec<str> = []
     if sel.conflicting {
         warnings.push(sel.conflict_warning.clone())
     }
@@ -677,6 +717,7 @@ pub fn aid_lookup(
             discogs_release_id: discogs_id,
             conflicting: sel.conflicting,
             conflict_warning: sel.conflict_warning.clone(),
+            min_score,
         }),
         best_score: sel.best_score,
         conflicting: sel.conflicting,

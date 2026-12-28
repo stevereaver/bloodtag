@@ -8,3 +8,4 @@
 * **2026-12-27 AcoustID conflict hardening**: Documented multi-recording AcoustID ranking, poisoned-cluster conflict warnings/low-confidence guards, and the pluggable secondary recognizer fallback contract.
 * **2026-12-28 recognizer metadata contract**: Documented optional recognizer `genre`/`year`/`date`, date-year normalization, no-release backfill warnings, Discogs fallback precedence, and high-confidence recognizer match boosting.
 * **2026-12-28 DJ crate search update**: Documented DJ/ripper title cleanup for Discogs search and optional CLI/batch `genre`/`style`/`year` search filters.
+* **2026-12-28 real-world MP3 edge cases**: Documented resilient partial-decode `fpcalc` handling, bare URL/domain spam cleanup and placeholder backfill, scene-pack albumless Discogs retries, and non-fatal confident AcoustID no-release fallback.

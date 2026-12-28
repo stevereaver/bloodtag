@@ -534,6 +534,9 @@ test "discogs_clean_title strips rip positions extensions and junk tags" {
     assert discogs_clean_title("B02-Vinyl Song") == "Vinyl Song"
     assert discogs_clean_title("Song (1).FLAC") == "Song"
     assert discogs_clean_title("Song (0daymusic.org)") == "Song"
+    assert discogs_clean_title("Got That (Original Mix) www.0dayrelease.com") == "Got That (Original Mix)"
+    assert discogs_clean_title("Move With It (Huxley Warehouse Dub).0dayrelease.com") == "Move With It (Huxley Warehouse Dub)"
+    assert discogs_clean_title("Move With It (Huxley Warehouse Dub)_www.0dayrelease.com") == "Move With It (Huxley Warehouse Dub)"
     assert discogs_clean_title("99 Luftballons") == "99 Luftballons"
 }
 
@@ -675,6 +678,49 @@ test "dg_lookup prefers exact artist over substring older release" {
         let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
         assert lookup.release.id == 2u64
         assert lookup.hit.is_some()
+    }
+}
+
+test "fpcalc nonzero exit keeps valid stdout fingerprint" {
+    let outcome: FpcalcOutcome = fpcalc_output_outcome("{\"duration\":231.5,\"fingerprint\":\"AQADtest-fingerprint\"}", false)
+    assert outcome.usable
+    assert outcome.duration_s == 231.5
+    assert outcome.fingerprint == "AQADtest-fingerprint"
+    assert outcome.warnings.len() == 1u64
+    assert outcome.warnings[0] == "acoustid: fpcalc exited non-zero after producing a fingerprint"
+}
+
+test "fpcalc unreadable audio is a nonfatal acoustid miss" {
+    let outcome: FpcalcOutcome = fpcalc_output_outcome("", false)
+    assert !outcome.usable
+    assert outcome.warnings.len() == 1u64
+    assert outcome.warnings[0].contains("continuing without acoustid")
+    let invalid: FpcalcOutcome = fpcalc_output_outcome("not json", true)
+    assert !invalid.usable
+    assert invalid.warnings[0].contains("invalid JSON")
+    let empty_fp: FpcalcOutcome = fpcalc_output_outcome("{\"duration\":0.0,\"fingerprint\":\"\"}", true)
+    assert !empty_fp.usable
+    assert empty_fp.warnings[0].contains("no usable fingerprint or duration")
+}
+
+test "run_fpcalc does not fail after the binary ran but produced no fingerprint" {
+    provide { std.sys.Process.Test } {
+        let outcome: FpcalcOutcome = run_fpcalc("fake-fpcalc", "corrupt-tail.mp3")?
+        assert !outcome.usable
+        assert outcome.warnings.len() == 1u64
+        assert outcome.warnings[0].contains("continuing without acoustid")
+    }
+}
+
+test "aid_lookup falls back without aborting when fpcalc cannot decode audio" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test } {
+        let agate: RateGate = rate_gate_new(0u64)
+        let mgate: RateGate = rate_gate_new(0u64)
+        let report: AidReport = aid_lookup("corrupt-tail.mp3", "key", "fake-fpcalc", 0.8, "", "", mut agate, mut mgate)?
+        assert report.hit.is_none()
+        assert report.best_score == 0.0
+        assert report.warnings.len() == 1u64
+        assert report.warnings[0].contains("continuing without acoustid")
     }
 }
 
@@ -955,6 +1001,8 @@ test "dg_lookup recognizer takes precedence over conflicting AcoustID" {
 test "dg_lookup uses recognizer directly when Discogs has no match" {
     provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
         http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Surf+Punks&release_title=Surf+Album" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Surf+Punks&track=Ballroom+Blitz" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Surf+Punks&release_title=Ballroom+Blitz" }, 200, "{\"results\":[]}")
         http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&q=Surf+Punks+Ballroom+Blitz" }, 200, "{\"results\":[]}")
         let c: Canonical = std.Default.default()
         c.title = .Some("Track 01")
@@ -1159,6 +1207,26 @@ test "dg_lookup pass1 searches base title but scores full mix" {
     }
 }
 
+test "dg_lookup ignores a nonexistent scene pack album after weak album search" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Huxley&release_title=Beatport+Top+100+April" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Huxley&track=Move+With+It" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Huxley&release_title=Move+With+It" }, 200, "{\"results\":[{\"id\":77,\"type\":\"release\",\"title\":\"Huxley - Move With It\",\"year\":\"2012\"}]}")
+        http.ClientStubCtrl.on_get("/releases/77", 200, "{\"id\":77,\"title\":\"Move With It\",\"artists\":[{\"name\":\"Huxley\"}],\"released\":\"2012-04-16\",\"genres\":[\"Electronic\"],\"styles\":[\"Deep House\"],\"tracklist\":[{\"position\":\"A1\",\"title\":\"Move With It (Huxley Warehouse Dub)\",\"type_\":\"track\",\"duration\":\"6:30\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/77\"}")
+        let c: Canonical = std.Default.default()
+        c.artist = .Some("Huxley")
+        c.album = .Some("Beatport Top 100 April")
+        c.title = .Some("Move With It (Huxley Warehouse Dub)")
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .Some(390.0), release_id: .None, aid: .None }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 77u64
+        assert lookup.hit.is_some()
+        assert lookup.confidence_level != "low"
+        assert lookup.patch.album == .None
+    }
+}
+
 test "dg_lookup falls back from track search to release_title search" {
     provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
         http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Artist&track=Club+Song" }, 200, "{\"results\":[]}")
@@ -1253,6 +1321,37 @@ test "dg_lookup acoustid compilation seeds search without compilation album" {
         assert lookup.patch.year == .Some("1994")
         assert lookup.patch.album == .Some("Love Come Down")
         assert lookup.source == "acoustid+discogs"
+    }
+}
+
+test "dg_lookup confident acoustid without discogs release warns without unsafe" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Real+Artist&track=Real+Song" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Real+Artist&release_title=Real+Song" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&q=Real+Artist+Real+Song" }, 200, "{\"results\":[]}")
+        let c: Canonical = std.Default.default()
+        c.title = .Some("Track 01")
+        let aid: AidInfo = AidInfo {
+            artist: "Real Artist".clone(),
+            title: "Real Song".clone(),
+            album: "".clone(),
+            album_is_compilation: false,
+            date: "1994".clone(),
+            duration_s: 240.0,
+            score: 0.95,
+            discogs_release_id: .None,
+        }
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .Some(240.0), release_id: .None, aid: .Some(aid) }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.source == "acoustid"
+        assert lookup.release.id == 0u64
+        assert lookup.acoustid_verified
+        assert lookup.confidence_level == "high"
+        assert lookup.warnings.contains("discogs: no matching release; using acoustid metadata")
+        assert lookup.patch.artist == .Some("Real Artist")
+        assert lookup.patch.title == .Some("Real Song")
+        assert !discogs_unsafe(lookup, "Track 01")
     }
 }
 
@@ -1423,6 +1522,28 @@ test "Discogs replaces placeholder genre values" {
     assert generic_track_title("TRACK18.flac")
     assert generic_track_title("03 - Filename Title.mp3")
     assert !generic_track_title("Trackside 18")
+}
+
+test "URL spam genre and album values count as placeholders" {
+    let c: Canonical = std.Default.default()
+    c.genre = .Some("www.electronicfresh.com")
+    c.album = .Some("electronicfresh.com")
+    assert field_empty(c.clone(), "genre")
+    assert field_empty(c.clone(), "album")
+    let rel: DgRelease = dg_release_fixture()
+    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c.clone(), rel, .None, .None, .None)
+    assert p.genre == .Some("Progressive Rock")
+    assert p.album == .Some("Wish You Were Here")
+    assert filled.contains("genre")
+    assert filled.contains("album")
+    let pack: Canonical = std.Default.default()
+    pack.album = .Some("VA – Beatport Top 100 Downloads May 2012 www.0dayrelease.com - Best 0day Dance Musics")
+    assert field_empty(pack, "album")
+    let real: Canonical = std.Default.default()
+    real.genre = .Some("House")
+    real.album = .Some("Move With It")
+    assert !field_empty(real.clone(), "genre")
+    assert !field_empty(real, "album")
 }
 
 test "dg_lookup caps a generic track title without artist or AcoustID" {

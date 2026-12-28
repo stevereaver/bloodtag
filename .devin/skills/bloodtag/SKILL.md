@@ -100,16 +100,20 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
 
 `bloodtag discogs FILE` (and `"discogs": true` batch items) look up the release
 on Discogs and fill empty canonical fields. Placeholder values count as empty:
-genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), zero date/year
-`"0"`/`"0000"`, generic CD-rip titles such as `Track 08` or
-`audiotrack 17`, and any title still ending in `.mp3` or `.flac`:
+genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), genre/album values
+containing URL/domain spam (`www.`, `http://`, `https://`, or common TLDs such
+as `.com`/`.net`/`.org`), zero date/year `"0"`/`"0000"`, generic CD-rip titles
+such as `Track 08` or `audiotrack 17`, and any title still ending in `.mp3` or
+`.flac`:
 
 - Search: `album_artist`/`artist` + `album`, else `artist` + `track` (title).
   Candidate discovery is a rate-gated fallback ladder for vinyl/12-inch singles:
   strip trailing mix/version parentheses in the structured search title (but
-  keep the full title for tracklist scoring); if needed try
-  `release_title=<base title>` for albumless files; then free-text `q=` with
-  and without the mix descriptor. Stop once a pass has a real track match with
+  keep the full title for tracklist scoring); if needed — including when an
+  unofficial scene/Beatport pack `album` makes the album-constrained pass weak —
+  retry albumless `artist + track=<base title>` and
+  `release_title=<base title>` searches; then free-text `q=` with and without
+  the mix descriptor. Stop once a pass has a real track match with
   non-low confidence. Search hits are scored on artist alignment (including
   token containment for credit variants), then the top candidates (up to 5 per
   pass) are fetched and re-scored on artist match, tracklist match (exact
@@ -119,8 +123,9 @@ genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), zero date/year
 - DJ/ripper cleanup before search and track matching strips leading BPM +
   Camelot prefixes (`150 - 3A -`, `130 5A`), numeric/vinyl positions
   (`031_`, `208 -`, `08-`, `A1 -`, `B02-`), `.mp3`/`.flac` suffixes, duplicate
-  `(1)` markers, `(unknown mix)`, domain tags such as `(0daymusic.org)`, and
-  bracketed ripper stamps. Musical descriptors such as `(Extended Mix)`,
+  `(1)` markers, `(unknown mix)`, domain tags such as `(0daymusic.org)`, bare
+  trailing URL/domain spam such as ` www.0dayrelease.com` or `.0dayrelease.com`,
+  and bracketed ripper stamps. Musical descriptors such as `(Extended Mix)`,
   `(Vocal Version)`, `(Club Mix)`, and `(Fly Version)` are preserved for mix
   scoring. This is internal search normalization only: a non-placeholder title
   tag is not overwritten merely because it contained DJ noise.
@@ -144,10 +149,16 @@ genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), zero date/year
 - **Confidence guard:** unless `--dry-run`/`--force`, `track: null` (with a
   known title) or `confidence_level: "low"` fails `unsafe` (exit 3). A direct
   `source: "recognizer"` result with confidence >=0.80 and artist+title is
-  exempt from the `track: null` guard because there is no Discogs release.
+  exempt from the `track: null` guard because there is no Discogs release. A
+  confident non-conflicting `source: "acoustid"` artist/title hit has the same
+  exemption and reports `discogs: no matching release; using acoustid metadata`.
 - **AcoustID:** `--acoustid` (+ `--acoustid-key`/`--fpcalc`/`--min-score`, or
-  manifest `"acoustid"`) fingerprints the audio via `fpcalc`, queries
-  api.acoustid.org with recording `sources`/`duration`, ranks all recordings
+  manifest `"acoustid"`) fingerprints the audio via `fpcalc` (stdout is parsed
+  before the exit status: valid fingerprint JSON is kept with a warning when
+  Chromaprint exits non-zero after a corrupt tail frame, while no usable
+  fingerprint is a non-fatal AcoustID miss; only a missing/unspawnable binary
+  fails fast), queries api.acoustid.org with recording `sources`/`duration`,
+  ranks all recordings
   above threshold using linkage count, duration proximity, and existing/patch
   artist/title agreement, and can pin/seed the Discogs match
   (`source: "acoustid+discogs"`) or fill fields directly (`"acoustid"`).

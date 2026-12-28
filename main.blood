@@ -541,6 +541,7 @@ fn discogs_match_out(l: DgLookup) -> DiscogsMatch {
 /// no matched track despite a known title, or an overall "low" confidence.
 fn discogs_unsafe(l: DgLookup, title: str) -> bool {
     if l.source == "recognizer" && l.recognizer_verified { return false }
+    if l.source == "acoustid" && l.acoustid_verified { return false }
     (title.len > 0u64 && l.hit.is_none()) || l.confidence_level == "low"
 }
 

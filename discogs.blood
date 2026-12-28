@@ -149,6 +149,9 @@ pub struct DgLookup {
     /// True when `source == "recognizer"` is backed by confidence >= 0.80
     /// and non-empty recognizer artist/title metadata.
     pub recognizer_verified: bool = false,
+    /// True when `source == "acoustid"` is backed by a confident,
+    /// non-conflicting AcoustID artist/title hit.
+    pub acoustid_verified: bool = false,
     pub warnings: Vec<str>,
 }
 
@@ -406,6 +409,113 @@ fn text_has_digit(s: str) -> bool {
     false
 }
 
+fn ascii_alnum_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || ascii_alpha_byte(b)
+}
+
+fn text_has_ascii_alnum(s: str) -> bool {
+    for i in 0..s.len {
+        if ascii_alnum_byte(s.byte(i)) { return true }
+    }
+    false
+}
+
+fn domainish_host_part(s: str) -> bool {
+    let seen_alnum: bool = false
+    for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        if ascii_alnum_byte(b) {
+            seen_alnum = true
+        } else if b != 46u8 && b != 45u8 {
+            return false
+        }
+    }
+    seen_alnum
+}
+
+/// True when free text carries URL/domain spam rather than useful metadata.
+/// This intentionally checks containment (not just suffixes): scene packs often
+/// append a domain in the middle of an album title before more ripper text.
+fn url_spam_text(s: str) -> bool {
+    let t: str = std.text.lower(std.text.trim(s))
+    if t.len == 0u64 { return false }
+    t.contains("www.") || t.contains("http://") || t.contains("https://")
+        || t.contains(".com") || t.contains(".net") || t.contains(".org")
+        || t.contains(".info") || t.contains(".biz") || t.contains(".me")
+        || t.contains(".to") || t.contains(".ru")
+}
+
+fn common_tld_suffix_len(t: str) -> u64 {
+    if t.ends_with(".info") { return 5u64 }
+    if t.ends_with(".com") || t.ends_with(".net") || t.ends_with(".org") || t.ends_with(".biz") { return 4u64 }
+    if t.ends_with(".me") || t.ends_with(".to") || t.ends_with(".ru") { return 3u64 }
+    0u64
+}
+
+fn tld_path_spam(t: str) -> bool {
+    t.contains(".com/") || t.contains(".net/") || t.contains(".org/")
+        || t.contains(".info/") || t.contains(".biz/") || t.contains(".me/")
+        || t.contains(".to/") || t.contains(".ru/")
+        || t.contains(".com?") || t.contains(".net?") || t.contains(".org?")
+        || t.contains(".info?") || t.contains(".biz?") || t.contains(".me?")
+        || t.contains(".to?") || t.contains(".ru?")
+}
+
+/// True for one contiguous bare URL/domain token. Unlike [[url_spam_text]],
+/// this is deliberately token-shaped so title cleanup only strips trailing spam
+/// tokens rather than deleting interior words.
+fn bare_url_spam_token(s: str) -> bool {
+    let t: str = std.text.lower(std.text.trim(s))
+    if t.len == 0u64 { return false }
+    for ch in t.chars() {
+        if ch == 32u32 || ch == 9u32 { return false }
+    }
+    if t.starts_with("http://") || t.starts_with("https://") { return text_has_ascii_alnum(t) }
+    if t.starts_with("www.") {
+        let rest: str = t[4u64..t.len].clone()
+        return t.len > 4u64 && (domainish_host_part(rest.clone()) || tld_path_spam(rest))
+    }
+    let suffix_len: u64 = common_tld_suffix_len(t)
+    if suffix_len > 0u64 && t.len > suffix_len {
+        return domainish_host_part(t[0u64..t.len - suffix_len].clone())
+    }
+    tld_path_spam(t) && text_has_ascii_alnum(t)
+}
+
+/// Removes trailing bare URL/domain spam tokens after whitespace, `.`, or `_`.
+/// Parenthesized domain spam is handled separately as a junk descriptor.
+fn strip_bare_url_spam(s: str) -> str {
+    let cur: str = std.text.trim(s)
+    loop {
+        let n: u64 = cur.len
+        if n == 0u64 { return cur }
+        let token_start: u64 = 0u64
+        for i in 0..n {
+            if ascii_space_byte(cur.byte(i)) { token_start = i + 1u64 }
+        }
+        if token_start >= n { return cur }
+        let cut: u64 = 0u64
+        let found: bool = false
+        if bare_url_spam_token(cur[token_start..n].clone()) {
+            cut = token_start
+            found = true
+        } else {
+            for j in token_start..n {
+                let b: u8 = cur.byte(j)
+                if (b == 46u8 || b == 95u8) && j + 1u64 < n {
+                    if bare_url_spam_token(cur[j + 1u64..n].clone()) {
+                        cut = j
+                        found = true
+                        break
+                    }
+                }
+            }
+        }
+        if !found { return cur }
+        cur = std.text.trim(cur[0u64..cut].clone())
+    }
+}
+
 fn descriptor_is_musical(t: str) -> bool {
     t.contains("mix") || t.contains("version") || t.contains("remix") || t.contains("rmx")
         || t.contains("edit") || t.contains("dub") || t.contains("instrumental")
@@ -422,9 +532,7 @@ fn descriptor_is_junk(inner: str, bracket: bool) -> bool {
     if t.len == 0u64 { return true }
     if t == "unknown" || t == "unknown mix" || t == "unknown version" { return true }
     if ascii_digits_only(t) && t.len <= 2u64 { return true }
-    if t.contains("www.") || t.contains("http://") || t.contains("https://")
-        || t.contains("0daymusic") || t.contains(".com") || t.contains(".org")
-        || t.contains(".net") || t.contains(".info") || t.contains(".biz") { return true }
+    if url_spam_text(t) || t.contains("0daymusic") { return true }
     if t == "mp3" || t == "flac" || t == "web" || t == "vinyl" || t == "cdm" || t == "cds"
         || t.contains("kbps") || t.contains("vinyl rip") || t.contains("webrip") || t.contains("web rip") { return true }
     let musical: bool = descriptor_is_musical(t)
@@ -498,8 +606,10 @@ fn strip_junk_descriptors(s: str) -> str {
 pub fn discogs_clean_title(s: str) -> str {
     let cur: str = strip_audio_extension(s)
     cur = strip_junk_descriptors(cur)
+    cur = strip_bare_url_spam(cur)
     cur = strip_leading_dj_prefixes(cur)
     cur = strip_audio_extension(cur)
+    cur = strip_bare_url_spam(cur)
     collapse_spaces(std.text.trim(cur))
 }
 
@@ -949,7 +1059,11 @@ pub fn generic_track_title(s: str) -> bool {
 
 fn placeholder_genre_value(s: str) -> bool {
     let g: str = std.text.lower(std.text.trim(s))
-    g == "other" || g == "unknown" || g == "none"
+    g == "other" || g == "unknown" || g == "none" || url_spam_text(g)
+}
+
+fn placeholder_album_value(s: str) -> bool {
+    url_spam_text(s)
 }
 
 fn placeholder_date_value(s: str) -> bool {
@@ -963,6 +1077,7 @@ fn optional_placeholder(c: Option<str>, kind: str) -> bool {
             if v.len == 0u64 { return true }
             if kind == "title" { return generic_track_title(v) }
             if kind == "genre" { return placeholder_genre_value(v) }
+            if kind == "album" { return placeholder_album_value(v) }
             if kind == "date" || kind == "year" { return placeholder_date_value(v) }
             false
         },
@@ -973,7 +1088,7 @@ fn optional_placeholder(c: Option<str>, kind: str) -> bool {
 fn field_empty(c: Canonical, name: str) -> bool {
     if name == "title" { return optional_placeholder(c.title, "title") }
     if name == "artist" { return c.artist.is_none() || c.artist == .Some("") }
-    if name == "album" { return c.album.is_none() || c.album == .Some("") }
+    if name == "album" { return optional_placeholder(c.album, "album") }
     if name == "album_artist" { return c.album_artist.is_none() || c.album_artist == .Some("") }
     if name == "composer" { return c.composer.is_none() || c.composer == .Some("") }
     if name == "comment" { return c.comment.is_none() || c.comment == .Some("") }
@@ -1499,7 +1614,17 @@ fn dg_discover_releases(mut gate: RateGate, token: str, q: DgQuery, file_s: Opti
     if dg_pass_confident(pass1, recognizer_verified) { return pass1 }
     all = append_cands(move all, pass1)
 
-    if q.album.len == 0u64 && base.len > 0u64 {
+    // A scene/Beatport pack name in TALB is not the real single/EP release.
+    // When the album-constrained first pass is weak, retry as though the file
+    // were albumless: first a normal track search, then the 12-inch-style
+    // release-title search.
+    if q.album.len > 0u64 && base.len > 0u64 {
+        let pass_track: Vec<DgCand> = dg_evaluate_search(mut gate, token, structured_terms(q.artist, "", base), q, file_s, filters.clone())?
+        if dg_pass_confident(pass_track, recognizer_verified) { return pass_track }
+        all = append_cands(move all, pass_track)
+    }
+
+    if base.len > 0u64 {
         let pass2: Vec<DgCand> = dg_evaluate_search(mut gate, token, structured_terms(q.artist, base, ""), q, file_s, filters.clone())?
         if dg_pass_confident(pass2, recognizer_verified) { return pass2 }
         all = append_cands(move all, pass2)
@@ -1824,10 +1949,13 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
                 let conf0: f64 = if a.score > 1.0 { 100.0 } else { a.score * 100.0 }
                 let conf: f64 = if a.conflicting && conf0 > 39.0 { 39.0 } else { conf0 }
                 let lvl: str = if conf >= 70.0 { "high" } else if conf >= 40.0 { "medium" } else { "low" }
+                let verified: bool = !a.conflicting && a.score >= a.min_score && a.artist.len > 0u64 && a.title.len > 0u64
                 let warnings: Vec<str> = []
                 if a.conflicting {
                     if a.conflict_warning.len > 0u64 { warnings.push(a.conflict_warning.clone()) }
                     else { warnings.push("acoustid: conflicting recordings on fingerprint; capping confidence to low") }
+                } else if verified {
+                    warnings.push("discogs: no matching release; using acoustid metadata")
                 }
                 return DgLookup {
                     release: dg_release_empty(),
@@ -1838,6 +1966,7 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
                     confidence_level: lvl,
                     candidates: [],
                     source: "acoustid",
+                    acoustid_verified: verified,
                     warnings,
                 }
             },
