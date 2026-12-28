@@ -22,7 +22,8 @@
           "discogs_year": { "type": "string" },
           "acoustid": { "type": "boolean" },
           "recognizer": { "type": "boolean" },
-          "sibling_hints": { "type": "boolean" }
+          "sibling_hints": { "type": "boolean" },
+          "filename_hints": { "type": "boolean" }
         }
       }
     },
@@ -30,6 +31,8 @@
     "force": { "type": "boolean" },
     "no_backup": { "type": "boolean" },
     "sibling_hints": { "type": "boolean" },
+    "sibling_dirs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "filename_hints": { "type": "boolean" },
     "discogs": {
       "type": "object",
       "additionalProperties": false,

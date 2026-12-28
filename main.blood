@@ -723,6 +723,56 @@ fn canonical_artist_hint(c: Canonical) -> str {
     opt_str(c.artist)
 }
 
+fn real_title_hint_value(value: str) -> bool {
+    value.len > 0u64 && !generic_track_title(value)
+}
+
+/// Computes which parts of a parsed filename hint are still eligible after
+/// tags/patch, AcoustID, recognizer evidence, and sibling hints have had their
+/// chance. Filename evidence is strictly the lowest-priority search seed.
+fn filename_hint_values(
+    seed: Canonical,
+    aid: Option<AidInfo>,
+    recognizer: Option<RecognizerInfo>,
+    sibling_artist: str,
+    sibling_title: str,
+    hint: FilenameHint,
+) -> (str, str) {
+    let artist_known: bool = sibling_tagged_artist_present(seed.artist.clone())
+        || sibling_tagged_artist_present(seed.album_artist.clone())
+        || sibling_artist.len > 0u64
+    match aid.clone() {
+        .Some(a) => {
+            if !a.conflicting && a.score >= a.min_score && a.artist.len > 0u64 && !placeholder_artist_value(a.artist.clone()) { artist_known = true }
+        },
+        .None => (),
+    }
+    match recognizer.clone() {
+        .Some(r) => {
+            if r.artist.len > 0u64 && !placeholder_artist_value(r.artist.clone()) { artist_known = true }
+        },
+        .None => (),
+    }
+
+    let title_known: bool = real_title_hint_value(opt_str(seed.title)) || sibling_title.len > 0u64
+    match aid {
+        .Some(a) => {
+            if !a.conflicting && a.score >= a.min_score && real_title_hint_value(a.title.clone()) { title_known = true }
+        },
+        .None => (),
+    }
+    match recognizer {
+        .Some(r) => {
+            if real_title_hint_value(r.title.clone()) { title_known = true }
+        },
+        .None => (),
+    }
+
+    let artist: str = if !artist_known { hint.artist.clone() } else { "" }
+    let title: str = if !title_known { hint.title.clone() } else { "" }
+    (artist, title)
+}
+
 /// Runs the AcoustID preflight for one file. Returns the report; `warn` gets a
 /// note when AcoustID had no confident match so callers can surface it.
 fn run_acoustid(
@@ -773,6 +823,8 @@ priv fn cmd_discogs(
     min_score: f64,
     recognizer_cmd: Option<str>,
     sibling_hints: bool,
+    sibling_dirs: Vec<str>,
+    filename_hints: bool,
     dg_genre: str,
     dg_style: str,
     dg_year: str,
@@ -818,7 +870,11 @@ priv fn cmd_discogs(
     let sibling_artist: str = ""
     let sibling_title: str = ""
     if sibling_hints && sibling_hint_needed(canon.clone(), aid.clone(), recognizer.clone()) {
-        let sib: SiblingHintOutcome = infer_sibling_hint(file.clone(), canon.clone())
+        let sib: SiblingHintOutcome = if sibling_dirs.len() > 0u64 {
+            infer_sibling_hint_with_dirs(file.clone(), canon.clone(), sibling_dirs.clone())
+        } else {
+            infer_sibling_hint(file.clone(), canon.clone())
+        }
         for si in 0..sib.warnings.len() {
             push_unique_warning(mut extra_warnings, sib.warnings[si].clone())
         }
@@ -830,12 +886,30 @@ priv fn cmd_discogs(
             .None => (),
         }
     }
+    let filename_artist: str = ""
+    let filename_title: str = ""
+    if filename_hints {
+        match infer_filename_hint(file.clone()) {
+            .Some(fh) => {
+                let (fa, ft): (str, str) = filename_hint_values(canon.clone(), aid.clone(), recognizer.clone(), sibling_artist.clone(), sibling_title.clone(), fh)
+                filename_artist = fa.clone()
+                filename_title = ft.clone()
+                if fa.len > 0u64 || ft.len > 0u64 {
+                    push_unique_warning(mut extra_warnings, filename_hint_warning(fa, ft))
+                }
+            },
+            .None => (),
+        }
+    }
     let gate: RateGate = rate_gate_new(interval_ms)
     let title_known0: str = opt_str(canon.title)
     if (title_known0.len == 0u64 || generic_track_title(title_known0)) && sibling_title.len > 0u64 {
         title_known0 = sibling_title.clone()
     }
-    let opts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id, aid, recognizer, genre: dg_genre.clone(), style: dg_style.clone(), year: dg_year.clone(), sibling_artist, sibling_title }
+    if (title_known0.len == 0u64 || generic_track_title(title_known0)) && filename_title.len > 0u64 {
+        title_known0 = filename_title.clone()
+    }
+    let opts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id, aid, recognizer, genre: dg_genre.clone(), style: dg_style.clone(), year: dg_year.clone(), sibling_artist, sibling_title, filename_artist, filename_title }
     let lookup: DgLookup = try { dg_lookup(mut gate, token, canon.clone(), opts)? } catch {
         e => return emit_error("discogs", .Some(file.clone()), e.code.clone(), e.message.clone()),
     }
@@ -926,6 +1000,7 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
     let rec_opts: Option<RecognizerOpts> = m.recognizer.clone()
     let agate: RateGate = rate_gate_new(AID_INTERVAL_MS)
     let mgate: RateGate = rate_gate_new(MB_INTERVAL_MS)
+    let batch_sibling_index: SiblingIndex = lazy_sibling_index(m.sibling_dirs.clone())
     let preps: Vec<Prep> = []
     let files: Vec<str> = []
     let matches: Vec<Option<DiscogsMatch>> = []
@@ -992,7 +1067,7 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
                 .None => m.sibling_hints == .Some(true),
             }
             if item_sibling_hints && sibling_hint_needed(seed.clone(), aid.clone(), recognizer.clone()) {
-                let sib: SiblingHintOutcome = infer_sibling_hint(item_file.clone(), seed.clone())
+                let sib: SiblingHintOutcome = infer_sibling_hint_with_index(item_file.clone(), seed.clone(), mut batch_sibling_index)
                 for si in 0..sib.warnings.len() {
                     push_unique_warning(mut item_notes, sib.warnings[si].clone())
                 }
@@ -1000,6 +1075,25 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
                     .Some(h) => {
                         sibling_artist = h.artist.clone()
                         sibling_title = h.title.clone()
+                    },
+                    .None => (),
+                }
+            }
+            let filename_artist: str = ""
+            let filename_title: str = ""
+            let item_filename_hints: bool = match m.operations[i].filename_hints {
+                .Some(v) => v,
+                .None => m.filename_hints == .Some(true),
+            }
+            if item_filename_hints {
+                match infer_filename_hint(item_file.clone()) {
+                    .Some(fh) => {
+                        let (fa, ft): (str, str) = filename_hint_values(seed.clone(), aid.clone(), recognizer.clone(), sibling_artist.clone(), sibling_title.clone(), fh)
+                        filename_artist = fa.clone()
+                        filename_title = ft.clone()
+                        if fa.len > 0u64 || ft.len > 0u64 {
+                            push_unique_warning(mut item_notes, filename_hint_warning(fa, ft))
+                        }
                     },
                     .None => (),
                 }
@@ -1020,7 +1114,10 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
             if (title_known0.len == 0u64 || generic_track_title(title_known0)) && sibling_title.len > 0u64 {
                 title_known0 = sibling_title.clone()
             }
-            let lopts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id: m.operations[i].discogs_release_id, aid, recognizer, genre: item_genre, style: item_style, year: item_year, sibling_artist, sibling_title }
+            if (title_known0.len == 0u64 || generic_track_title(title_known0)) && filename_title.len > 0u64 {
+                title_known0 = filename_title.clone()
+            }
+            let lopts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id: m.operations[i].discogs_release_id, aid, recognizer, genre: item_genre, style: item_style, year: item_year, sibling_artist, sibling_title, filename_artist, filename_title }
             let lookup: DgLookup = try { dg_lookup(mut gate, token, seed.clone(), lopts)? } catch {
                 e => return emit_error("batch", .Some(item_file.clone()), e.code.clone(), e.message.clone()),
             }
@@ -1116,12 +1213,15 @@ fn usage_text() -> str {
     s.push("\n  batch MANIFEST                                 apply manifest operations")
     s.push("\n  discogs FILE [--token T] [--interval-ms N] [--release-id ID]")
     s.push("\n      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]")
-    s.push("\n      [--recognizer-cmd CMD] [--sibling-hints] [--discogs-genre GENRE]")
+    s.push("\n      [--recognizer-cmd CMD] [--sibling-hints] [--sibling-dir DIR] [--filename-hints]")
+    s.push("\n      [--discogs-genre GENRE]")
     s.push("\n      [--discogs-style STYLE] [--discogs-year YEAR] [--dry-run] [--force] [--no-backup]")
     s.push("\n      look up the release on Discogs and fill empty fields (token: --token, discogs.token, or DISCOGS_TOKEN)")
     s.push("\n      --release-id pins a Discogs release; --acoustid runs an fpcalc/AcoustID preflight")
     s.push("\n      --recognizer-cmd runs CMD FILE as a secondary recognizer fallback")
     s.push("\n      --sibling-hints cautiously seeds missing artist/title evidence from matching tagged siblings")
+    s.push("\n      --sibling-dir DIR recursively adds a sibling search root (repeatable; implies --sibling-hints)")
+    s.push("\n      --filename-hints cautiously uses Artist - Title filename evidence as the lowest-priority seed")
     s.push("\n      --discogs-genre/style/year narrow every Discogs search pass")
     s.push("\n")
     s
@@ -1216,6 +1316,8 @@ pub fn main() -> u8 {
             let min_score: f64 = AID_DEFAULT_MIN_SCORE
             let recognizer_cmd: Option<str> = .None
             let sibling_hints: bool = false
+            let sibling_dirs: Vec<str> = []
+            let filename_hints: bool = false
             let dg_genre: str = ""
             let dg_style: str = ""
             let dg_year: str = ""
@@ -1237,6 +1339,16 @@ pub fn main() -> u8 {
                 } else if a == "--sibling-hints" {
                     sibling_hints = true
                     i += 1u64
+                } else if a == "--filename-hints" {
+                    filename_hints = true
+                    i += 1u64
+                } else if a == "--sibling-dir" {
+                    if i + 1u64 >= args.len() {
+                        return emit_error("discogs", file.clone(), "bad_request", "--sibling-dir requires a value")
+                    }
+                    sibling_dirs.push(args[i + 1u64].clone())
+                    sibling_hints = true
+                    i += 2u64
                 } else if a == "--token" {
                     if i + 1u64 >= args.len() {
                         return emit_error("discogs", file.clone(), "bad_request", "--token requires a value")
@@ -1327,7 +1439,7 @@ pub fn main() -> u8 {
                 .Some(f) => f,
                 .None => return usage(),
             }
-            return cmd_discogs(file, token, interval_ms, dry, force, no_backup, release_id, acoustid, aid_key, fpcalc, min_score, recognizer_cmd, sibling_hints, dg_genre, dg_style, dg_year)
+            return cmd_discogs(file, token, interval_ms, dry, force, no_backup, release_id, acoustid, aid_key, fpcalc, min_score, recognizer_cmd, sibling_hints, sibling_dirs, filename_hints, dg_genre, dg_style, dg_year)
         }
         emit_error(command, .None, "bad_request", "unknown command")
     }

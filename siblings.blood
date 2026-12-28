@@ -20,6 +20,32 @@ pub struct SiblingHintOutcome {
     pub warnings: Vec<str>,
 }
 
+/// One audio file in a recursively built external sibling index. The parsed
+/// filename is cached so batch runs do not re-walk or re-parse large libraries
+/// for every operation.
+pub struct SiblingIndexEntry {
+    pub path: str,
+    pub name: str,
+    pub info: SiblingNameInfo,
+}
+
+/// Recursive filename-only index of extra sibling search roots. Tag bytes are
+/// not read while indexing; files are opened only after their normalized base
+/// title matches the target.
+pub struct SiblingIndex {
+    pub entries: Vec<SiblingIndexEntry>,
+    pub warnings: Vec<str>,
+    pub pending_dirs: Vec<str>,
+    pub indexed: bool,
+}
+
+/// A cautious artist/title hint parsed from the target filename itself.
+pub struct FilenameHint {
+    pub artist: str,
+    pub title: str,
+    pub base: str,
+}
+
 fn sibling_no_hint(move warnings: Vec<str>) -> SiblingHintOutcome {
     SiblingHintOutcome { hint: .None, warnings }
 }
@@ -285,75 +311,60 @@ fn join_sibling_artists(names: Vec<str>) -> str {
     out
 }
 
-/// Infers a missing artist from tagged sibling files whose filenames derive the
-/// same normalized base title. Directory entries are filtered by filename first;
-/// only matching `.mp3`/`.flac` candidates are opened for metadata inspection.
-pub fn infer_sibling_hint(path: str, seed: Canonical) -> SiblingHintOutcome needs { std.sys.Fs } {
-    let warnings: Vec<str> = []
-    let target: SiblingNameInfo = sibling_target_info(path, seed)
-    if !sibling_title_specific(target.base, target.base_norm) {
-        return sibling_no_hint(warnings)
-    }
-    let parent: str = path_parent_dir(path)
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(parent.clone())?
-    } catch {
-        _ => {
-            warnings.push("sibling_hint: cannot list parent directory; skipped")
-            return sibling_no_hint(warnings)
-        },
-    }
-    let target_name_low: str = std.text.lower(path_file_name(path))
-    let keys: Vec<str> = []
-    let artists: Vec<str> = []
-    let sources: Vec<str> = []
-    for ei in 0..entries.len() {
-        let e = entries[ei].clone()
-        if !(e.kind is std.sys.FileKind.File) && !(e.kind is std.sys.FileKind.Symlink) { continue }
-        if !audio_sibling_filename(e.name.clone()) { continue }
-        if std.text.lower(e.name.clone()) == target_name_low { continue }
-        let info: SiblingNameInfo = sibling_parse_filename(e.name.clone())
-        if info.base_norm != target.base_norm { continue }
+struct SiblingScan {
+    keys: Vec<str>,
+    artists: Vec<str>,
+    sources: Vec<str>,
+}
 
-        // Cover-song guard: an explicit artist in the target filename wins over
-        // any disagreeing sibling tag, so covers in the same folder cannot lend
-        // the original artist to the target.
-        let cpath: str = join_sibling_path(parent.clone(), e.name.clone())
-        let (tagged_artist, tagged_title): (str, str) = try {
-            read_sibling_tags(cpath.clone())?
-        } catch {
-            _ => ("", ""),
-        }
-        let tagged_empty: bool = tagged_artist.len == 0u64 || placeholder_artist_value(tagged_artist.clone())
-        let candidate_artist: str = if tagged_empty {
-            sibling_artist_from_title(tagged_title, target.base_norm.clone())
-        } else {
-            tagged_artist.clone()
-        }
-        if candidate_artist.len == 0u64 || placeholder_artist_value(candidate_artist.clone()) { continue }
-        if !sibling_artist_compatible(target.artist.clone(), candidate_artist.clone()) { continue }
-        let key: str = norm_artist(candidate_artist.clone())
-        if key.len == 0u64 { continue }
-        if !keys.contains(key.clone()) {
-            keys.push(key)
-            artists.push(candidate_artist)
-            sources.push(e.name.clone())
-        }
+fn sibling_scan_new() -> SiblingScan {
+    SiblingScan { keys: [], artists: [], sources: [] }
+}
+
+/// Reads tags for one filename-matched candidate and adds its normalized artist
+/// to the consensus scan. All safety guards are applied here so same-directory
+/// and external-directory candidates behave identically.
+fn sibling_scan_candidate(mut scan: SiblingScan, target: SiblingNameInfo, cpath: str, source_name: str) needs { std.sys.Fs } {
+    // Cover-song guard: an explicit artist in the target filename wins over
+    // any disagreeing sibling tag, so covers cannot lend the original artist
+    // to the target.
+    let (tagged_artist, tagged_title): (str, str) = try {
+        read_sibling_tags(cpath.clone())?
+    } catch {
+        _ => ("", ""),
     }
-    if keys.len() == 0u64 {
+    let tagged_empty: bool = tagged_artist.len == 0u64 || placeholder_artist_value(tagged_artist.clone())
+    let candidate_artist: str = if tagged_empty {
+        sibling_artist_from_title(tagged_title, target.base_norm.clone())
+    } else {
+        tagged_artist.clone()
+    }
+    if candidate_artist.len == 0u64 || placeholder_artist_value(candidate_artist.clone()) { return }
+    if !sibling_artist_compatible(target.artist.clone(), candidate_artist.clone()) { return }
+    let key: str = norm_artist(candidate_artist.clone())
+    if key.len == 0u64 { return }
+    if !scan.keys.contains(key.clone()) {
+        scan.keys.push(key)
+        scan.artists.push(candidate_artist)
+        scan.sources.push(source_name.clone())
+    }
+}
+
+fn sibling_finish_scan(target: SiblingNameInfo, scan: SiblingScan, move warnings: Vec<str>) -> SiblingHintOutcome {
+    if scan.keys.len() == 0u64 {
         return sibling_no_hint(warnings)
     }
-    if keys.len() > 1u64 {
+    if scan.keys.len() > 1u64 {
         let msg: str = "sibling_hint: conflicting sibling artists ("
-        msg.push(join_sibling_artists(artists))
+        msg.push(join_sibling_artists(scan.artists))
         msg.push("); skipped")
         warnings.push(msg)
         return sibling_no_hint(warnings)
     }
     let hint: SiblingHint = SiblingHint {
-        artist: artists[0].clone(),
+        artist: scan.artists[0].clone(),
         title: target.title.clone(),
-        source_file: sources[0].clone(),
+        source_file: scan.sources[0].clone(),
     }
     let msg: str = "sibling_hint: inferred artist '"
     msg.push(hint.artist.clone())
@@ -362,6 +373,224 @@ pub fn infer_sibling_hint(path: str, seed: Canonical) -> SiblingHintOutcome need
     msg.push("'")
     warnings.push(msg)
     SiblingHintOutcome { hint: .Some(hint), warnings }
+}
+
+fn sibling_path_key(path: str) -> str {
+    std.text.lower(path.replace("\\", "/"))
+}
+
+fn build_sibling_index_dir(dir: str, mut entries: Vec<SiblingIndexEntry>, mut warnings: Vec<str>, depth: u64) needs { std.sys.Fs } {
+    if depth > 64u64 {
+        warnings.push("sibling_hint: maximum sibling directory depth reached; skipped deeper entries")
+        return
+    }
+    let items: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir.clone())?
+    } catch {
+        _ => {
+            let msg: str = "sibling_hint: cannot list sibling directory '"
+            msg.push(dir.clone())
+            msg.push("'; skipped")
+            warnings.push(msg)
+            return
+        },
+    }
+    for i in 0..items.len() {
+        let e = items[i].clone()
+        let child: str = join_sibling_path(dir.clone(), e.name.clone())
+        if e.kind is std.sys.FileKind.Dir {
+            build_sibling_index_dir(child, mut entries, mut warnings, depth + 1u64)
+        } else if (e.kind is std.sys.FileKind.File || e.kind is std.sys.FileKind.Symlink) && audio_sibling_filename(e.name.clone()) {
+            entries.push(SiblingIndexEntry {
+                path: child,
+                name: e.name.clone(),
+                info: sibling_parse_filename(e.name.clone()),
+            })
+        }
+    }
+}
+
+/// Builds the recursive filename-only index for extra sibling roots once. This
+/// is intentionally cheap for large libraries: no audio file is opened here.
+pub fn build_sibling_index(dirs: Vec<str>) -> SiblingIndex needs { std.sys.Fs } {
+    let entries: Vec<SiblingIndexEntry> = []
+    let warnings: Vec<str> = []
+    for i in 0..dirs.len() {
+        let dir: str = std.text.trim(dirs[i].clone())
+        if dir.len == 0u64 { continue }
+        build_sibling_index_dir(dir, mut entries, mut warnings, 0u64)
+    }
+    SiblingIndex { entries, warnings, pending_dirs: [], indexed: true }
+}
+
+/// An external-root index whose recursive walk is deferred until Tier 1 first
+/// misses. Batch keeps this value across operations, so the walk happens at
+/// most once per batch run rather than once per operation.
+pub fn lazy_sibling_index(dirs: Vec<str>) -> SiblingIndex {
+    SiblingIndex { entries: [], warnings: [], pending_dirs: dirs.clone(), indexed: false }
+}
+
+fn ensure_sibling_index(mut index: SiblingIndex) needs { std.sys.Fs } {
+    if index.indexed { return }
+    let dirs: Vec<str> = index.pending_dirs.clone()
+    index.pending_dirs = []
+    for i in 0..dirs.len() {
+        let dir: str = std.text.trim(dirs[i].clone())
+        if dir.len == 0u64 { continue }
+        build_sibling_index_dir(dir, mut index.entries, mut index.warnings, 0u64)
+    }
+    index.indexed = true
+}
+
+struct SiblingTier1 {
+    target: SiblingNameInfo,
+    scan: SiblingScan,
+    warnings: Vec<str>,
+    specific: bool,
+}
+
+/// Scans only the target's immediate parent directory. This remains the first
+/// tier even when external roots are configured, so a local unanimous answer
+/// or conflict avoids the cost of recursive external indexing in one-off use.
+fn sibling_scan_tier1(path: str, seed: Canonical) -> SiblingTier1 needs { std.sys.Fs } {
+    let warnings: Vec<str> = []
+    let target: SiblingNameInfo = sibling_target_info(path, seed)
+    let scan: SiblingScan = sibling_scan_new()
+    if !sibling_title_specific(target.base.clone(), target.base_norm.clone()) {
+        return SiblingTier1 { target, scan, warnings, specific: false }
+    }
+    let parent: str = path_parent_dir(path)
+    let target_name_low: str = std.text.lower(path_file_name(path))
+    let parent_entries: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(parent.clone())?)
+    } catch {
+        _ => {
+            warnings.push("sibling_hint: cannot list parent directory; skipped")
+            .None
+        },
+    }
+    match parent_entries {
+        .Some(entries) => {
+            for ei in 0..entries.len() {
+                let e = entries[ei].clone()
+                if !(e.kind is std.sys.FileKind.File) && !(e.kind is std.sys.FileKind.Symlink) { continue }
+                if !audio_sibling_filename(e.name.clone()) { continue }
+                if std.text.lower(e.name.clone()) == target_name_low { continue }
+                let info: SiblingNameInfo = sibling_parse_filename(e.name.clone())
+                if info.base_norm != target.base_norm { continue }
+                let cpath: str = join_sibling_path(parent.clone(), e.name.clone())
+                sibling_scan_candidate(mut scan, target.clone(), cpath, e.name.clone())
+            }
+        },
+        .None => (),
+    }
+    SiblingTier1 { target, scan, warnings, specific: true }
+}
+
+/// Scans the recursive external index. It is filename-first just like Tier 1:
+/// only entries whose cached normalized filename base matches the target are
+/// opened through the fast metadata reader.
+fn infer_sibling_external(path: str, target: SiblingNameInfo, mut index: SiblingIndex, move warnings: Vec<str>) -> SiblingHintOutcome needs { std.sys.Fs } {
+    ensure_sibling_index(mut index)
+    for wi in 0..index.warnings.len() {
+        if !warnings.contains(index.warnings[wi].clone()) { warnings.push(index.warnings[wi].clone()) }
+    }
+    if index.entries.len() == 0u64 {
+        return sibling_no_hint(move warnings)
+    }
+    let target_key: str = sibling_path_key(path)
+    let scan: SiblingScan = sibling_scan_new()
+    for i in 0..index.entries.len() {
+        let entry = index.entries[i]
+        if entry.info.base_norm != target.base_norm { continue }
+        if sibling_path_key(entry.path.clone()) == target_key { continue }
+        sibling_scan_candidate(mut scan, target.clone(), entry.path.clone(), entry.path.clone())
+    }
+    sibling_finish_scan(target, scan, move warnings)
+}
+
+/// Infers a missing artist using a pre-built recursive external-directory
+/// index. The target's immediate parent is always scanned first; external
+/// entries are considered only when that tier produces no candidate artist.
+pub fn infer_sibling_hint_with_index(path: str, seed: Canonical, mut index: SiblingIndex) -> SiblingHintOutcome needs { std.sys.Fs } {
+    let tier: SiblingTier1 = sibling_scan_tier1(path, seed)
+    if !tier.specific {
+        return sibling_no_hint(move tier.warnings)
+    }
+    if tier.scan.keys.len() > 0u64 {
+        return sibling_finish_scan(tier.target, tier.scan, move tier.warnings)
+    }
+    infer_sibling_external(path, tier.target, mut index, move tier.warnings)
+}
+
+/// Infers a missing artist from tagged sibling files whose filenames derive the
+/// same normalized base title. Directory entries are filtered by filename first;
+/// only matching `.mp3`/`.flac` candidates are opened for metadata inspection.
+pub fn infer_sibling_hint(path: str, seed: Canonical) -> SiblingHintOutcome needs { std.sys.Fs } {
+    let empty: SiblingIndex = SiblingIndex { entries: [], warnings: [], pending_dirs: [], indexed: true }
+    infer_sibling_hint_with_index(path, seed, mut empty)
+}
+
+/// Convenience wrapper for one-off CLI use. Unlike the batch path, this defers
+/// the recursive walk until the same-directory tier has definitely missed.
+pub fn infer_sibling_hint_with_dirs(path: str, seed: Canonical, dirs: Vec<str>) -> SiblingHintOutcome needs { std.sys.Fs } {
+    let index: SiblingIndex = lazy_sibling_index(dirs)
+    infer_sibling_hint_with_index(path, seed, mut index)
+}
+
+fn filename_pure_camelot_key(s: str) -> bool {
+    let t: str = std.text.trim(strip_audio_extension(s))
+    if t.len == 0u64 { return false }
+    camelot_key_len_at(t, 0u64) == t.len
+}
+
+/// Filename hints accept slightly shorter titles than sibling consensus hints,
+/// but still reject generic rip names, placeholders, bare Camelot keys, and
+/// URL/domain spam.
+fn filename_title_specific(base: str, base_norm: str) -> bool {
+    if sibling_char_len(base_norm) < 4u64 { return false }
+    if generic_track_title(base.clone()) { return false }
+    if filename_pure_camelot_key(base.clone()) { return false }
+    if url_spam_text(base.clone()) { return false }
+    let n: str = norm_track(base)
+    n != "intro" && n != "outro" && n != "untitled"
+}
+
+/// Parses an opt-in last-resort hint from an audio filename. The result is only
+/// a Discogs search seed: it must still survive normal release verification and
+/// confidence/unsafe guards before anything is written.
+pub fn infer_filename_hint(path: str) -> Option<FilenameHint> {
+    let info: SiblingNameInfo = sibling_parse_filename(path_file_name(path))
+    if info.title.len == 0u64 || !filename_title_specific(info.base.clone(), info.base_norm.clone()) {
+        return .None
+    }
+    let artist: str = std.text.trim(info.artist.clone())
+    if !sibling_title_artist_safe(artist.clone()) || url_spam_text(artist.clone()) {
+        artist = ""
+    }
+    .Some(FilenameHint { artist, title: info.title.clone(), base: info.base.clone() })
+}
+
+/// Formats the non-fatal filename-hint audit warning using only the fields that
+/// are actually eligible to seed the lookup.
+pub fn filename_hint_warning(artist: str, title: str) -> str {
+    let msg: str = "filename_hint: inferred "
+    let parts: Vec<str> = []
+    if artist.len > 0u64 {
+        let a: str = "artist '"
+        a.push(artist)
+        a.push("'")
+        parts.push(a)
+    }
+    if title.len > 0u64 {
+        let t: str = "title '"
+        t.push(title)
+        t.push("'")
+        parts.push(t)
+    }
+    msg.push(std.text.join(parts, ", "))
+    msg.push(" from filename")
+    msg
 }
 
 fn sibling_tagged_artist_present(value: Option<str>) -> bool {

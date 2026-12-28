@@ -11,8 +11,8 @@ generated: { by: devin/swe-2-flash, at: "2026-12-27T07:35:00Z" }
 ```
 bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
                      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]
-                     [--recognizer-cmd CMD] [--sibling-hints]
-                     [--discogs-genre GENRE] [--discogs-style STYLE] [--discogs-year YEAR]
+                     [--recognizer-cmd CMD] [--sibling-hints] [--sibling-dir DIR]
+                     [--filename-hints] [--discogs-genre GENRE] [--discogs-style STYLE] [--discogs-year YEAR]
                      [--dry-run] [--force] [--no-backup]
 ```
 
@@ -102,9 +102,39 @@ characters and generic placeholders such as `Track 01`, `intro`, `outro`, and
 An explicit `Artist - Title` prefix in the target filename is a cover-song
 guard, so a disagreeing sibling artist is rejected. The unanimous sibling artist
 (and the cleaned filename title including its mix descriptor when no real title
-tag exists) only seeds the normal Discogs search and confidence scoring — it is
+tag exists) only seeds the normal Discogs search and confidence scoring -- it is
 never blindly copied. Successful use adds a non-fatal `sibling_hint:` warning
 naming the source sibling; conflicting sibling artists abort with a warning.
+
+Repeatable `--sibling-dir DIR` implies `--sibling-hints` and adds external roots
+that are searched recursively after the immediate parent directory. If Tier 1
+finds a unanimous or conflicting matching tagged sibling, external roots are not
+consulted. Tier 2 uses filename-first filtering over the recursive index and
+opens only same-base-title `.mp3`/`.flac` candidates through the fast metadata
+reader. The same consensus, cover-song, title-length, and tagged-title artist
+extraction guards apply across directories; external successes name the full
+sibling path in the warning. Batch manifests use top-level `sibling_dirs` and
+build that recursive filename index once per batch run.
+
+# Filename hints
+
+`--filename-hints` is off by default and is strictly lower priority than real
+tags/patch data, confident non-conflicting AcoustID evidence, recognizer
+evidence, and sibling hints. It reuses the normalized filename parser for
+`Artist - Title` names, including underscore cleanup, leading track/vinyl/
+BPM/Camelot prefix removal, scene-suffix cleanup, domain-spam removal, and
+preservation of musical descriptors such as `(Extended Mix)` or `(Fly Version)`.
+It skips noisy or generic names: base titles under four non-space characters,
+`Track 08`-style placeholders, `Intro`/`Outro`/`Untitled`, bare Camelot keys,
+and domain-shaped filenames.
+
+The parsed value only fills `artist` and/or `title` evidence that is still empty
+or placeholder after every stronger step. It is always a Discogs search seed,
+never direct tag text: normal candidate scoring, confidence, and the `unsafe`
+guard still decide whether anything can be written. Successful inference adds a
+non-fatal warning such as `filename_hint: inferred artist '...', title '...'
+from filename`. Batch manifests support top-level `filename_hints` plus a
+per-item override.
 
 # Optional search filters
 

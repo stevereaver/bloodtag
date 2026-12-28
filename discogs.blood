@@ -134,6 +134,12 @@ pub struct DgLookupOpts {
     /// Cleaned filename title (including mix descriptor) used only to seed the
     /// query when the file has no non-placeholder title tag.
     pub sibling_title: str = "",
+    /// Last-resort artist parsed from the target filename; lower priority than
+    /// sibling evidence and all audio recognizers.
+    pub filename_artist: str = "",
+    /// Last-resort filename title (including mix descriptor); lower priority
+    /// than sibling evidence and all audio recognizers.
+    pub filename_title: str = "",
 }
 
 /// Result of a Discogs lookup: the release, the matched track, the patch of
@@ -1901,7 +1907,8 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
     let artist: str = opt_str(c.album_artist)
     if artist.len == 0u64 { artist = opt_str(c.artist) }
     let sibling_artist: str = std.text.trim(opts.sibling_artist.clone())
-    if sibling_artist.len > 0u64 && placeholder_artist_value(artist.clone()) {
+    let filename_artist: str = std.text.trim(opts.filename_artist.clone())
+    if (sibling_artist.len > 0u64 || filename_artist.len > 0u64) && placeholder_artist_value(artist.clone()) {
         let track_artist: str = opt_str(c.artist)
         if track_artist.len > 0u64 && !placeholder_artist_value(track_artist.clone()) {
             artist = track_artist
@@ -1915,13 +1922,23 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
     let file_title_search: str = discogs_clean_title(file_title)
     let title: str = file_title_search.clone()
     let match_title: str = file_title_search.clone()
-    if artist.len == 0u64 && sibling_artist.len > 0u64 {
-        artist = sibling_artist.clone()
+    if artist.len == 0u64 {
+        if sibling_artist.len > 0u64 {
+            artist = sibling_artist.clone()
+        } else if filename_artist.len > 0u64 {
+            artist = filename_artist.clone()
+        }
     }
     let sibling_title: str = std.text.trim(opts.sibling_title.clone())
-    if sibling_title.len > 0u64 && (file_title.len == 0u64 || file_title_generic) {
-        title = sibling_title.clone()
-        match_title = sibling_title.clone()
+    let filename_title: str = std.text.trim(opts.filename_title.clone())
+    if file_title.len == 0u64 || file_title_generic {
+        if sibling_title.len > 0u64 {
+            title = sibling_title.clone()
+            match_title = sibling_title.clone()
+        } else if filename_title.len > 0u64 {
+            title = filename_title.clone()
+            match_title = filename_title.clone()
+        }
     }
     let has_real_aid_title: bool = false
     let pin: Option<u64> = opts.release_id

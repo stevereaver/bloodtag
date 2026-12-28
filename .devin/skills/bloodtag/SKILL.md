@@ -27,8 +27,8 @@ bloodtag set FILE [--dry-run] [--force] [--no-backup]
 bloodtag batch MANIFEST [--dry-run equivalent via manifest flags]
 bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
                      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]
-                     [--recognizer-cmd CMD] [--sibling-hints]
-                     [--discogs-genre GENRE] [--discogs-style STYLE] [--discogs-year YEAR]
+                     [--recognizer-cmd CMD] [--sibling-hints] [--sibling-dir DIR]
+                     [--filename-hints] [--discogs-genre GENRE] [--discogs-style STYLE] [--discogs-year YEAR]
                      [--dry-run] [--force] [--no-backup]
 ```
 
@@ -73,11 +73,13 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
     { "file": "a.mp3", "patch": { "title": "A" } },
     { "file": "b.flac", "patch": {}, "discogs": true,
       "discogs_release_id": 12345, "acoustid": true, "recognizer": true,
-      "sibling_hints": true, "discogs_genre": "House",
+      "sibling_hints": true, "filename_hints": true, "discogs_genre": "House",
       "discogs_style": "Deep House", "discogs_year": "1994" }
   ],
   "dry_run": false, "force": false, "no_backup": false,
   "sibling_hints": false,
+  "sibling_dirs": ["reference-library"],
+  "filename_hints": false,
   "discogs": { "token": "...", "interval_ms": 1100,
                "genre": "Electronic", "style": "Techno", "year": "1992" },
   "acoustid": { "api_key": "...", "fpcalc": "fpcalc", "min_score": 0.8 },
@@ -89,9 +91,11 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
   fills that are empty are applied *before* the explicit `patch` (patch wins).
 - `"discogs_release_id"` pins the lookup to one release (skips search);
   `"acoustid": true` runs the AcoustID preflight for that item. Top-level or
-  per-item `"sibling_hints": true` opts into cautious same-directory sibling
-  artist inference for artistless Discogs items (off by default; per-item
-  values override the top-level default).
+  per-item `"sibling_hints": true` opts into cautious sibling artist inference
+  for artistless Discogs items (off by default; per-item values override the
+  top-level default). Top-level `"sibling_dirs"` adds recursively scanned
+  external reference roots, indexed once per batch run. Top-level or per-item
+  `"filename_hints": true` opts into the lower-priority filename fallback.
 - `discogs.token` falls back to the `DISCOGS_TOKEN` env var; `interval_ms`
   defaults to 1100. Optional `discogs.genre`/`style`/`year` are crate-level
   search filters applied to every Discogs search pass; per-item `discogs_genre`,
@@ -161,6 +165,20 @@ such as `Track 08` or `audiotrack 17`, and any title still ending in `.mp3` or
   and filename title+mix only seed normal Discogs verification/scoring; they
   are not blindly copied. Responses carry a non-fatal `sibling_hint:` warning
   naming the source sibling, or a conflict warning when inference is aborted.
+- **Cross-directory siblings:** repeatable `--sibling-dir DIR` implies
+  `--sibling-hints`; batch `"sibling_dirs": [...]` supplies the same external
+  roots. The immediate parent directory is always tier 1. Recursive tier-2
+  roots are indexed by filename, scanned only after tier 1 misses, opened only
+  on normalized-base-title matches, and cached once per batch run. Tier-2 hits
+  use the same guards and identify the matched sibling path in the warning.
+- **Filename hints:** `--filename-hints` / batch `"filename_hints": true` is a
+  strictly last-resort opt-in. It parses `Artist - Title` filenames using the
+  DJ/scene cleanup pipeline, preserves musical mix descriptors, skips generic,
+  very short, Camelot-key, and domain-shaped filenames, and fills only artist
+  and/or title evidence still empty after tags/patch, confident AcoustID,
+  recognizer, and sibling hints. Filename evidence always goes through normal
+  Discogs verification/confidence and the unsafe guard; use is reported in a
+  non-fatal `filename_hint:` warning.
 - **Release pinning:** `--release-id ID` / `"discogs_release_id"` fetches
   `/releases/{id}` directly — use it to pick a lower-ranked `candidates` entry.
 - **Confidence guard:** unless `--dry-run`/`--force`, `track: null` (with a
@@ -288,7 +306,7 @@ self-contained executable/wrapper there; use batch `args` for an interpreter.
 ## Repo layout
 
 `main.blood` CLI/batch pipeline · `discogs.blood` Discogs client + scoring ·
-`siblings.blood` filename-first sibling hint inference ·
+`siblings.blood` filename-first sibling inference/indexes and filename hints ·
 `acoustid.blood` fpcalc/AcoustID ranking/conflict detection/MusicBrainz preflight ·
 `recognizer.blood` external recognizer process hook ·
 `model.blood` types, `mp3.blood` ID3v2.2/v2.3/v2.4 parser/upgrader, `flac.blood` parser, `tags.blood` patch

@@ -57,13 +57,21 @@ generate a personal access token) rather than guessing.
   `/database/search` fallback request, narrowing genre-specific crates and
   ambiguous titles. Empty/omitted filters preserve the old unfiltered search.
 - `--sibling-hints` / batch `sibling_hints` is an opt-in seed for artistless
-  files. It is filename-first for large folders: only same-directory `.mp3` /
-  `.flac` names sharing the normalized base title are opened for tags. Generic
-  or very short titles are skipped, all tagged matching siblings must agree on
-  a normalized artist, and an explicit artist prefix in the target filename
-  rejects disagreeing siblings as a cover-song guard. The result seeds normal
-  Discogs verification rather than being copied blindly, and is reported in a
-  non-fatal `sibling_hint:` warning.
+  files. It is filename-first for large folders: only `.mp3` / `.flac` names
+  sharing the normalized base title are opened for tags. Generic or very short
+  titles are skipped, all tagged matching siblings must agree on a normalized
+  artist, and an explicit artist prefix in the target filename rejects
+  disagreeing siblings as a cover-song guard. The same directory is tier 1;
+  repeatable `--sibling-dir` or top-level batch `sibling_dirs` adds recursive
+  external reference roots as tier 2, indexed once per batch run. The result
+  seeds normal Discogs verification rather than being copied blindly, and is
+  reported in a non-fatal `sibling_hint:` warning (with the external sibling
+  path for tier-2 matches).
+- `--filename-hints` / batch `filename_hints` is a separate last-resort opt-in.
+  It parses `Artist - Title` filenames after DJ/scene cleanup, skips generic or
+  domain-shaped names, fills only artist/title evidence still missing after
+  tags, AcoustID, recognizer, and sibling hints, and still requires normal
+  Discogs verification plus the unsafe guard. Use is reported as `filename_hint:`.
 - `"discogs_release_id"` / `--release-id` pins a release and skips the
   search; use it after inspecting `candidates` in a dry run.
 - Unless `--dry-run`/`--force`, a `track: null` match (with a known title) or
@@ -145,7 +153,9 @@ generate a personal access token) rather than guessing.
    `fpcalc` and an AcoustID key), optionally with `--recognizer-cmd` as a
    fallback for AcoustID misses or poisoned conflicting clusters. For untagged
    alternate mixes/vinyl sides beside tagged siblings, consider `--sibling-hints`
-   and inspect the emitted `sibling_hint:` warning before writing.
+   (plus `--sibling-dir` for a reference library) and inspect the emitted
+   `sibling_hint:` warning before writing. Use `--filename-hints` only as a
+   last resort for completely tagless files.
 4. For many files, build a batch manifest with `"discogs": true` per item and
    `discogs.token`/`interval_ms` (plus optional crate `genre`/`style`/`year`
    filters) at the top level; dry-run a sample first.

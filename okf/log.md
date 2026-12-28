@@ -9,3 +9,4 @@
 * **2026-12-28 recognizer metadata contract**: Documented optional recognizer `genre`/`year`/`date`, date-year normalization, no-release backfill warnings, Discogs fallback precedence, and high-confidence recognizer match boosting.
 * **2026-12-28 DJ crate search update**: Documented DJ/ripper title cleanup for Discogs search and optional CLI/batch `genre`/`style`/`year` search filters.
 * **2026-12-28 real-world MP3 edge cases**: Documented resilient partial-decode `fpcalc` handling, bare URL/domain spam cleanup and placeholder backfill, scene-pack albumless Discogs retries, and non-fatal confident AcoustID no-release fallback.
+* **2026-12-28 hint fallback update**: Documented opt-in lowest-priority filename hints and two-tier recursive cross-directory sibling search with batch index caching.

@@ -24,13 +24,15 @@ sources:
     { "file": "a.mp3", "patch": { "title": "A" } },
     { "file": "b.flac", "patch": {}, "discogs": true,
       "discogs_release_id": 12345, "acoustid": true, "recognizer": true,
-      "sibling_hints": true, "discogs_genre": "House",
+      "sibling_hints": true, "filename_hints": true, "discogs_genre": "House",
       "discogs_style": "Deep House", "discogs_year": "1994" }
   ],
   "dry_run": false,
   "force": false,
   "no_backup": false,
   "sibling_hints": false,
+  "sibling_dirs": ["reference-library"],
+  "filename_hints": false,
   "discogs": { "token": "...", "interval_ms": 1100,
                "genre": "Electronic", "style": "Techno", "year": "1992" },
   "acoustid": { "api_key": "...", "fpcalc": "fpcalc", "min_score": 0.8 },
@@ -47,10 +49,16 @@ sources:
   search and fetches `/releases/{id}` directly.
 - `acoustid` — optional per-item boolean; runs the AcoustID/fpcalc preflight
   before matching (only meaningful with `discogs: true`).
-- `sibling_hints` � optional top-level default or per-item override (off by
+- `sibling_hints` -- optional top-level default or per-item override (off by
   default). When true for a Discogs item with no artist, bloodtag may infer a
-  Discogs search seed from tagged same-directory siblings with the same
-  normalized filename base title, subject to consensus and cover-song guards.
+  Discogs search seed from tagged siblings with the same normalized filename
+  base title, subject to consensus and cover-song guards. The target directory
+  is checked first. Top-level `sibling_dirs` optionally adds recursively scanned
+  external reference roots; batch builds that filename-only index once per run.
+- `filename_hints` -- optional top-level default or per-item override (off by
+  default). It is the lowest-priority `Artist - Title` filename seed, used only
+  for artist/title evidence still empty after tags/patch, AcoustID, recognizer,
+  and sibling hints, and still subject to Discogs verification and unsafe guards.
 - `dry_run`, `force`, `no_backup` — manifest-level write flags, same meaning
   as the `set` flags.
 - `discogs.token` — optional when `DISCOGS_TOKEN` is set in the environment.

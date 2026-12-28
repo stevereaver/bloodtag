@@ -162,6 +162,8 @@ pub struct BatchItem {
     pub recognizer: Option<bool> = .None,
     /// Optional per-item override for inferring a missing artist hint from tagged sibling files.
     pub sibling_hints: Option<bool> = .None,
+    /// Optional per-item override for last-resort artist/title hints parsed from the filename.
+    pub filename_hints: Option<bool> = .None,
 }
 
 /// Discogs settings for a batch manifest.
@@ -212,6 +214,10 @@ pub struct BatchManifest {
     pub no_backup: Option<bool> = .None,
     /// Default sibling-artist hint inference for Discogs operations; items may override it.
     pub sibling_hints: Option<bool> = .None,
+    /// Extra roots searched recursively for tagged sibling files after the target's own directory.
+    pub sibling_dirs: Vec<str> = [],
+    /// Default last-resort filename hint parsing for Discogs operations; items may override it.
+    pub filename_hints: Option<bool> = .None,
     pub discogs: Option<DiscogsOpts> = .None,
     pub acoustid: Option<AcoustIdOpts> = .None,
     pub recognizer: Option<RecognizerOpts> = .None,

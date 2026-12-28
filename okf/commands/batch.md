@@ -19,7 +19,7 @@ tokens, rate intervals, optional Discogs genre/style/year search filters,
 AcoustID settings, and the secondary recognizer command
 for items with `"discogs": true` / `"acoustid": true` (plus optional per-item
 `discogs_release_id` pins, `recognizer` enable/disable overrides, and
-optional `sibling_hints` defaults/overrides).
+optional `sibling_hints`/`filename_hints` defaults and per-item overrides, plus top-level recursive `sibling_dirs`).
 
 # Behavior
 
