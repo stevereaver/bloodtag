@@ -17,6 +17,9 @@
           "patch": { "$ref": "patch.schema.json" },
           "discogs": { "type": "boolean" },
           "discogs_release_id": { "type": "integer", "minimum": 1 },
+          "discogs_genre": { "type": "string" },
+          "discogs_style": { "type": "string" },
+          "discogs_year": { "type": "string" },
           "acoustid": { "type": "boolean" },
           "recognizer": { "type": "boolean" }
         }
@@ -30,7 +33,10 @@
       "additionalProperties": false,
       "properties": {
         "token": { "type": "string" },
-        "interval_ms": { "type": "integer", "minimum": 0 }
+        "interval_ms": { "type": "integer", "minimum": 0 },
+        "genre": { "type": "string" },
+        "style": { "type": "string" },
+        "year": { "type": "string" }
       }
     },
     "acoustid": {

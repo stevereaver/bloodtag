@@ -286,7 +286,7 @@ test "dg_build_patch fills only empty fields" {
         score: 4u64,
         duration_s: .None,
     })
-    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, hit, .None)
+    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, hit, .None, .None)
     assert p.artist == .Some("Pink Floyd")
     assert p.album == .Some("Wish You Were Here")
     assert p.album_artist == .Some("Pink Floyd")
@@ -317,7 +317,7 @@ test "dg_build_patch does not overwrite existing fields" {
         score: 4u64,
         duration_s: .None,
     })
-    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, hit, .None)
+    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, hit, .None, .None)
     assert p.title == .None
     assert p.artist == .None
     assert p.album == .None
@@ -339,7 +339,7 @@ test "dg_build_patch falls back to AcoustID title without a track hit" {
         score: 0.95,
         discogs_release_id: .None,
     }
-    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, .None, .Some(aid))
+    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, .None, .Some(aid), .None)
     assert p.title == .Some("AcoustID Title")
     assert filled.contains("title")
 }
@@ -358,7 +358,7 @@ test "dg_build_patch does not overwrite existing title with AcoustID fallback" {
         score: 0.95,
         discogs_release_id: .None,
     }
-    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, .None, .Some(aid))
+    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, .None, .Some(aid), .None)
     assert p.title == .None
     assert !filled.contains("title")
 }
@@ -400,6 +400,63 @@ test "merge_patches prefers explicit patch fields" {
     assert clears.contains("genre")
 }
 
+
+test "dg_lookup recognizer discogs prefers release genre and year" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Rec+Artist&track=Song" }, 200, "{\"results\":[{\"id\":31,\"type\":\"release\",\"title\":\"Rec Artist - Song\",\"year\":\"1982\"}]}")
+        http.ClientStubCtrl.on_get("/releases/31", 200, "{\"id\":31,\"title\":\"Song\",\"artists\":[{\"name\":\"Rec Artist\"}],\"released\":\"1982-05-06\",\"genres\":[\"Rock\"],\"styles\":[\"New Wave\"],\"tracklist\":[{\"position\":\"1\",\"title\":\"Song\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/31\"}")
+        let c: Canonical = std.Default.default()
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Rec Artist".clone(), title: "Song".clone(), album: "".clone(), genre: "Recognizer Genre".clone(), date: "1991".clone(), year: "1991".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .Some(200.0), release_id: .None, aid: .None, recognizer: .Some(rec) }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.source == "recognizer+discogs"
+        assert lookup.patch.genre == .Some("New Wave")
+        assert lookup.patch.date == .Some("1982-05-06")
+        assert lookup.patch.year == .Some("1982")
+    }
+}
+
+test "dg_lookup recognizer discogs falls back to recognizer genre and year" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Rec+Artist&track=Song" }, 200, "{\"results\":[{\"id\":32,\"type\":\"release\",\"title\":\"Rec Artist - Song\",\"year\":\"1982\"}]}")
+        http.ClientStubCtrl.on_get("/releases/32", 200, "{\"id\":32,\"title\":\"Song\",\"artists\":[{\"name\":\"Rec Artist\"}],\"tracklist\":[{\"position\":\"1\",\"title\":\"Song\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/32\"}")
+        let c: Canonical = std.Default.default()
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Rec Artist".clone(), title: "Song".clone(), album: "".clone(), genre: "Recognizer Genre".clone(), date: "1991-01-01".clone(), year: "1991".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .Some(200.0), release_id: .None, aid: .None, recognizer: .Some(rec) }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.source == "recognizer+discogs"
+        assert lookup.patch.genre == .Some("Recognizer Genre")
+        assert lookup.patch.date == .Some("1991-01-01")
+        assert lookup.patch.year == .Some("1991")
+        assert lookup.filled.contains("genre")
+        assert lookup.filled.contains("date")
+        assert lookup.filled.contains("year")
+    }
+}
+
+test "dg_lookup high confidence recognizer boost tolerates artist credit differences" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let search_hits: str = "{\"results\":[{\"id\":33,\"type\":\"release\",\"title\":\"Sadhana Sargam - Song\",\"year\":\"1991\"}]}"
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Sadhana+Sargam&track=Song+%28Mix%29+Radio+Edit" }, 200, search_hits.clone())
+        http.ClientStubCtrl.on_get("/releases/33", 200, "{\"id\":33,\"title\":\"Vishwatma\",\"artists\":[{\"name\":\"Viju Shah, Anand Bakshi\"}],\"tracklist\":[{\"position\":\"1\",\"title\":\"Song Radio Edit (Mix)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"CD\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/33\"}")
+        let c: Canonical = std.Default.default()
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Sadhana Sargam".clone(), title: "Song (Mix) Radio Edit".clone(), album: "".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None, recognizer: .Some(rec) }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.source == "recognizer+discogs"
+        match lookup.hit {
+            .Some(h) => assert h.score == 3u64,
+            .None => assert false,
+        }
+        assert lookup.candidates[0].score == 34u64
+        assert lookup.confidence == 54.0
+        assert lookup.confidence_level == "medium"
+    }
+}
+
 fn dg_clear_title() -> Vec<str> {
     let v: Vec<str> = []
     v.push("title")
@@ -425,6 +482,21 @@ test "merge_patches clear title suppresses discogs title" {
     assert clears.contains("title")
 }
 
+test "dg_lookup cleans noisy DJ title and applies search filters" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&track=i+feel+good&genre=Electronic&style=Techno&year=1992" }, 200, "{\"results\":[{\"id\":90,\"type\":\"release\",\"title\":\"Club Artist - Club EP\",\"year\":\"1992\"}]}")
+        http.ClientStubCtrl.on_get("/releases/90", 200, "{\"id\":90,\"title\":\"Club EP\",\"artists\":[{\"name\":\"Club Artist\"}],\"released\":\"1992-01-01\",\"genres\":[\"Electronic\"],\"styles\":[\"Techno\"],\"tracklist\":[{\"position\":\"A1\",\"title\":\"I Feel Good\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/90\"}")
+        let c: Canonical = std.Default.default()
+        c.title = .Some("150 - 3A - i feel good (unknown mix)")
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None, genre: "Electronic".clone(), style: "Techno".clone(), year: "1992".clone() }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 90u64
+        assert lookup.hit.is_some()
+        assert lookup.patch.title == .None
+    }
+}
+
 test "dg_lookup ranks release containing the track over an older miss" {
     provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
         http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&track=Welcome+to+the+Machine" }, 200, "{\"results\":[{\"id\":42,\"type\":\"release\",\"title\":\"Later\",\"year\":\"1999\"},{\"id\":7,\"type\":\"release\",\"title\":\"Earlier\",\"year\":\"1975\"}]}")
@@ -443,6 +515,51 @@ test "dg_lookup ranks release containing the track over an older miss" {
         assert lookup.candidates.len() == 2u64
         assert lookup.confidence_level != "low"
     }
+}
+
+test "discogs_clean_title strips DJ BPM Camelot prefixes" {
+    assert discogs_clean_title("150 - 3A - i feel good (unknown mix)") == "i feel good"
+    assert discogs_clean_title("130 5A TILT I DREAM") == "TILT I DREAM"
+    assert discogs_clean_title("60 1A Lowered") == "Lowered"
+    assert discogs_clean_title("220 12b Upper") == "Upper"
+    assert discogs_clean_title("59 1A Not A BPM Prefix") == "59 1A Not A BPM Prefix"
+}
+
+test "discogs_clean_title strips rip positions extensions and junk tags" {
+    assert discogs_clean_title("031_Pino D'angelo - Evelonpapa Evelonmama") == "Pino D'angelo - Evelonpapa Evelonmama"
+    assert discogs_clean_title("208 - Warehouse Track") == "Warehouse Track"
+    assert discogs_clean_title("08-the drill vs light My Fire ( Miguel Vieira rmx) [jett 09 2006]") == "the drill vs light My Fire (Miguel Vieira rmx)"
+    assert discogs_clean_title("09 Digikal.mp3") == "Digikal"
+    assert discogs_clean_title("A1 - Vinyl Song") == "Vinyl Song"
+    assert discogs_clean_title("B02-Vinyl Song") == "Vinyl Song"
+    assert discogs_clean_title("Song (1).FLAC") == "Song"
+    assert discogs_clean_title("Song (0daymusic.org)") == "Song"
+    assert discogs_clean_title("99 Luftballons") == "99 Luftballons"
+}
+
+test "discogs_clean_title preserves musical mix descriptors for scoring" {
+    assert discogs_clean_title("150 - 3A - I Feel Good (Extended Mix)") == "I Feel Good (Extended Mix)"
+    assert track_score("150 - 3A - i feel good (unknown mix)", "I Feel Good") == 4u64
+    assert track_score("130 5A I Feel Good (Extended Mix)", "I Feel Good (Extended Mix)") == 4u64
+    assert track_score("130 5A I Feel Good (Extended Mix)", "I Feel Good") == 1u64
+}
+
+test "dg_search_path appends optional genre style and year filters" {
+    let terms: DgSearchTerms = structured_terms("", "", "I Feel Good")
+    let filters: DgSearchFilters = DgSearchFilters { genre: "Electronic".clone(), style: "Techno".clone(), year: "1990-1995".clone() }
+    assert dg_search_path(terms, filters) == "/database/search?type=release&per_page=25&track=I+Feel+Good&genre=Electronic&style=Techno&year=1990-1995"
+    let qf: DgSearchTerms = q_terms("I Feel Good Extended Mix")
+    assert dg_search_path(qf, filters).contains("q=I+Feel+Good+Extended+Mix&genre=Electronic&style=Techno&year=1990-1995")
+}
+
+test "dg_search_path omits empty genre style and year filters" {
+    let terms: DgSearchTerms = structured_terms("", "", "I Feel Good")
+    let filters: DgSearchFilters = DgSearchFilters { genre: "".clone(), style: "".clone(), year: "".clone() }
+    let path: str = dg_search_path(terms, filters)
+    assert path == "/database/search?type=release&per_page=25&track=I+Feel+Good"
+    assert !path.contains("genre=")
+    assert !path.contains("style=")
+    assert !path.contains("year=")
 }
 
 test "norm_track ignores apostrophes and punctuation" {
@@ -688,6 +805,9 @@ test "recognizer stdout parsing handles match empty and invalid json" {
         .Some(h) => {
             assert h.artist == "Surf Punks"
             assert h.title == "Ballroom Blitz"
+            assert h.genre == ""
+            assert h.date == ""
+            assert h.year == ""
             assert h.confidence == 0.95
         },
         .None => assert false,
@@ -698,6 +818,43 @@ test "recognizer stdout parsing handles match empty and invalid json" {
     let (bad_hit, bad_warning): (Option<RecognizerInfo>, str) = recognizer_parse_stdout("not json")
     assert bad_hit.is_none()
     assert bad_warning == "recognizer: command produced invalid JSON"
+}
+
+test "recognizer stdout decodes genre year and normalized date" {
+    let (hit, warning): (Option<RecognizerInfo>, str) = recognizer_parse_stdout("{\"artist\":\"Sadhana Sargam\",\"title\":\"Saat Samundar Paar, Pt. 1\",\"album\":\"Vishwatma\",\"genre\":\"Bollywood\",\"year\":\"1991\",\"date\":\"1991\",\"confidence\":0.95}")
+    assert warning == ""
+    match hit {
+        .Some(h) => {
+            assert h.genre == "Bollywood"
+            assert h.year == "1991"
+            assert h.date == "1991"
+        },
+        .None => assert false,
+    }
+    let (date_hit, _dw): (Option<RecognizerInfo>, str) = recognizer_parse_stdout("{\"artist\":\"A\",\"title\":\"T\",\"date\":\"1991-01-01\"}")
+    match date_hit {
+        .Some(h) => {
+            assert h.date == "1991-01-01"
+            assert h.year == "1991"
+        },
+        .None => assert false,
+    }
+    let (year_hit, _yw): (Option<RecognizerInfo>, str) = recognizer_parse_stdout("{\"artist\":\"A\",\"title\":\"T\",\"year\":\"1992\"}")
+    match year_hit {
+        .Some(h) => {
+            assert h.date == "1992"
+            assert h.year == "1992"
+        },
+        .None => assert false,
+    }
+    let (zero_hit, _zw): (Option<RecognizerInfo>, str) = recognizer_parse_stdout("{\"artist\":\"A\",\"title\":\"T\",\"year\":\"0000\",\"date\":\"0\"}")
+    match zero_hit {
+        .Some(h) => {
+            assert h.date == ""
+            assert h.year == ""
+        },
+        .None => assert false,
+    }
 }
 
 test "batch manifest decodes recognizer settings" {
@@ -715,6 +872,22 @@ test "batch manifest decodes recognizer settings" {
         .Some(v) => assert !v,
         .None => assert false,
     }
+}
+
+test "batch manifest decodes discogs search filters" {
+    let body: str = "{\"operations\":[{\"file\":\"a.mp3\",\"patch\":{},\"discogs\":true,\"discogs_genre\":\"House\",\"discogs_style\":\"Deep House\",\"discogs_year\":\"1994\"}],\"discogs\":{\"token\":\"tok\",\"interval_ms\":1100,\"genre\":\"Electronic\",\"style\":\"Techno\",\"year\":\"1990-1995\"}}"
+    let m: BatchManifest = std.json.decode<BatchManifest>(body)?
+    match m.discogs {
+        .Some(d) => {
+            assert d.genre == .Some("Electronic")
+            assert d.style == .Some("Techno")
+            assert d.year == .Some("1990-1995")
+        },
+        .None => assert false,
+    }
+    assert m.operations[0].discogs_genre == .Some("House")
+    assert m.operations[0].discogs_style == .Some("Deep House")
+    assert m.operations[0].discogs_year == .Some("1994")
 }
 
 fn conflicting_aid_fixture() -> AidInfo {
@@ -784,16 +957,66 @@ test "dg_lookup uses recognizer directly when Discogs has no match" {
         http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Surf+Punks&release_title=Surf+Album" }, 200, "{\"results\":[]}")
         http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&q=Surf+Punks+Ballroom+Blitz" }, 200, "{\"results\":[]}")
         let c: Canonical = std.Default.default()
-        let rec: RecognizerInfo = RecognizerInfo { artist: "Surf Punks".clone(), title: "Ballroom Blitz".clone(), album: "Surf Album".clone(), confidence: 0.95 }
+        c.title = .Some("Track 01")
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Surf Punks".clone(), title: "Ballroom Blitz".clone(), album: "Surf Album".clone(), genre: "Surf Rock".clone(), date: "1982-01-01".clone(), year: "1982".clone(), confidence: 0.95 }
         let gate: RateGate = rate_gate_new(0u64)
         let opts: DgLookupOpts = DgLookupOpts { duration_s: .Some(200.0), release_id: .None, aid: .None, recognizer: .Some(rec) }
         let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
         assert lookup.source == "recognizer"
         assert lookup.confidence == 95.0
         assert lookup.patch.artist == .Some("Surf Punks")
+        assert lookup.patch.album_artist == .Some("Surf Punks")
         assert lookup.patch.title == .Some("Ballroom Blitz")
         assert lookup.patch.album == .Some("Surf Album")
+        assert lookup.patch.genre == .Some("Surf Rock")
+        assert lookup.patch.date == .Some("1982-01-01")
+        assert lookup.patch.year == .Some("1982")
+        assert lookup.filled.contains("artist")
+        assert lookup.filled.contains("title")
+        assert lookup.filled.contains("album")
+        assert lookup.filled.contains("genre")
+        assert lookup.filled.contains("date")
+        assert lookup.filled.contains("year")
+        assert lookup.warnings.contains("discogs: no matching release; using recognizer metadata")
+        assert !discogs_unsafe(lookup, "Track 01")
     }
+}
+
+
+test "recognizer backfill preserves real tags and clear suppresses values" {
+    let c: Canonical = std.Default.default()
+    c.artist = .Some("Existing Artist")
+    c.genre = .Some("Existing Genre")
+    c.date = .Some("1988")
+    c.year = .Some("1988")
+    let rec: RecognizerInfo = RecognizerInfo { artist: "Recognizer Artist".clone(), title: "Recognizer Title".clone(), album: "Recognizer Album".clone(), genre: "Recognizer Genre".clone(), date: "1991-01-01".clone(), year: "1991".clone(), confidence: 0.95 }
+    let (p, filled): (Patch, Vec<str>) = recognizer_build_patch(c, rec)
+    assert p.artist == .None
+    assert p.genre == .None
+    assert p.date == .None
+    assert p.year == .None
+    assert p.title == .Some("Recognizer Title")
+    assert p.album == .Some("Recognizer Album")
+    assert !filled.contains("artist")
+    assert !filled.contains("genre")
+    let clear_names: Vec<str> = []
+    clear_names.push("genre")
+    let user: Patch = Patch {
+        title: .None, artist: .None, album: .None, album_artist: .None,
+        composer: .None, comment: .None, genre: .None, track_number: .None, track_total: .None,
+        disc_number: .None, disc_total: .None, date: .None, year: .None, lyrics: .None,
+        pictures: .None, clear: .Some(clear_names),
+    }
+    let dg: Patch = Patch {
+        title: .None, artist: .None, album: .None, album_artist: .None,
+        composer: .None, comment: .None, genre: .Some("Recognizer Genre"), track_number: .None, track_total: .None,
+        disc_number: .None, disc_total: .None, date: .None, year: .None, lyrics: .None,
+        pictures: .None, clear: .None,
+    }
+    let merged: Patch = merge_patches(mut dg, user)
+    assert merged.genre == .None
+    let clears: Vec<str> = match merged.clear { .Some(v) => v, .None => [] }
+    assert clears.contains("genre")
 }
 
 
@@ -1127,13 +1350,13 @@ test "Discogs backfills release year over a zero placeholder year" {
     let doc: Mp3Doc = parse_mp3(mp3_v23_fixture("0", ""))?
     let c: Canonical = canonical_from_mp3(doc)?
     let rel: DgRelease = dg_release_fixture()
-    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, .None, .None)
+    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, .None, .None, .None)
     assert p.year == .Some("1975")
     assert p.date == .Some("1975-09-12")
     assert filled.contains("year")
     let direct: Canonical = std.Default.default()
     direct.year = .Some("0")
-    let (p2, filled2): (Patch, Vec<str>) = dg_build_patch(direct, rel, .None, .None)
+    let (p2, filled2): (Patch, Vec<str>) = dg_build_patch(direct, rel, .None, .None, .None)
     assert p2.year == .Some("1975")
     assert filled2.contains("year")
 }
@@ -1192,7 +1415,7 @@ test "Discogs replaces placeholder genre values" {
     let c: Canonical = std.Default.default()
     c.genre = .Some("Other")
     let rel: DgRelease = dg_release_fixture()
-    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, .None, .None)
+    let (p, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, .None, .None, .None)
     assert p.genre == .Some("Progressive Rock")
     assert filled.contains("genre")
     assert generic_track_title("Track 08")

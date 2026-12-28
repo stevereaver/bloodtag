@@ -7,6 +7,12 @@ pub struct RecognizerInfo {
     pub artist: str,
     pub title: str,
     pub album: str,
+    /// Optional recognizer-reported genre text.
+    pub genre: str = "",
+    /// Optional release/date text. Kept consistent with `year` when possible.
+    pub date: str = "",
+    /// Optional four-digit release year.
+    pub year: str = "",
     /// Recognizer-reported confidence, normally 0..1 but 0..100 is accepted.
     pub confidence: f64,
 }
@@ -23,17 +29,58 @@ struct RecognizerJson {
     artist: str = "",
     title: str = "",
     album: str = "",
+    genre: str = "",
+    year: str = "",
+    date: str = "",
     confidence: f64 = 0.0,
+}
+
+fn recognizer_year_prefix(s: str) -> str {
+    let out: str = ""
+    for ch in s.chars() {
+        if out.len() >= 4u64 { break }
+        out.push_char(ch)
+    }
+    if valid_year_value(out) { out } else { "" }
+}
+
+/// Normalizes optional recognizer date/year text. A valid date supplies the
+/// four-digit year; a valid year alone also serves as the date. Placeholder
+/// zeroes and malformed years are ignored.
+pub fn recognizer_normalize_date_year(date: str, year: str) -> (str, str) {
+    let d: str = std.text.trim(date)
+    let y: str = std.text.trim(year)
+    if placeholder_year_value(d) { d = "" }
+    if !valid_year_value(y) { y = "" }
+    if d.len == 0u64 {
+        if y.len > 0u64 { return (y.clone(), y) }
+        return ("", "")
+    }
+    let dy: str = recognizer_year_prefix(d)
+    if dy.len > 0u64 { y = dy }
+    (d, y)
+}
+
+/// Returns a recognizer hit with date/year consistency normalized.
+pub fn recognizer_normalized(move r: RecognizerInfo) -> RecognizerInfo {
+    let (d, y): (str, str) = recognizer_normalize_date_year(r.date.clone(), r.year.clone())
+    r.date = d
+    r.year = y
+    r.genre = std.text.trim(r.genre)
+    r
 }
 
 fn recognizer_effective_hit(move j: RecognizerJson) -> Option<RecognizerInfo> {
     if j.artist.len == 0u64 && j.title.len == 0u64 { return .None }
-    .Some(RecognizerInfo {
+    .Some(recognizer_normalized(RecognizerInfo {
         artist: j.artist,
         title: j.title,
         album: j.album,
+        genre: j.genre,
+        date: j.date,
+        year: j.year,
         confidence: j.confidence,
-    })
+    }))
 }
 
 /// Parses recognizer stdout. Empty/missing artist+title and invalid JSON are

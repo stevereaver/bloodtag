@@ -149,6 +149,12 @@ pub struct BatchItem {
     pub discogs: Option<bool> = .None,
     /// Pins the Discogs lookup to this release id, skipping `/database/search`.
     pub discogs_release_id: Option<u64> = .None,
+    /// Optional per-item override for the batch Discogs genre search filter.
+    pub discogs_genre: Option<str> = .None,
+    /// Optional per-item override for the batch Discogs style search filter.
+    pub discogs_style: Option<str> = .None,
+    /// Optional per-item override for the batch Discogs year search filter.
+    pub discogs_year: Option<str> = .None,
     /// When true, runs the optional AcoustID/fpcalc preflight before Discogs matching.
     pub acoustid: Option<bool> = .None,
     /// Enables/disables the configured secondary recognizer fallback for this item.
@@ -164,6 +170,12 @@ pub struct DiscogsOpts {
     pub token: Option<str> = .None,
     /// Minimum milliseconds between Discogs API calls (default 1100).
     pub interval_ms: Option<u64> = .None,
+    /// Optional Discogs search genre filter.
+    pub genre: Option<str> = .None,
+    /// Optional Discogs search style filter.
+    pub style: Option<str> = .None,
+    /// Optional Discogs search year filter, passed through as the `year` query value.
+    pub year: Option<str> = .None,
 }
 
 /// AcoustID preflight settings for a batch manifest or the `discogs` command.

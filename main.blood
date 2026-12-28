@@ -540,6 +540,7 @@ fn discogs_match_out(l: DgLookup) -> DiscogsMatch {
 /// True when a lookup result is too weak to write without `--force`:
 /// no matched track despite a known title, or an overall "low" confidence.
 fn discogs_unsafe(l: DgLookup, title: str) -> bool {
+    if l.source == "recognizer" && l.recognizer_verified { return false }
     (title.len > 0u64 && l.hit.is_none()) || l.confidence_level == "low"
 }
 
@@ -644,6 +645,9 @@ priv fn cmd_discogs(
     fpcalc: Option<str>,
     min_score: f64,
     recognizer_cmd: Option<str>,
+    dg_genre: str,
+    dg_style: str,
+    dg_year: str,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, http.Client, std.sys.Clock, std.sys.Process } {
     let token: str = try { resolve_discogs_token(token_flag, .None)? } catch {
         e => return emit_error("discogs", .Some(file.clone()), e.code.clone(), e.message.clone()),
@@ -684,7 +688,7 @@ priv fn cmd_discogs(
         .None => (),
     }
     let gate: RateGate = rate_gate_new(interval_ms)
-    let opts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id, aid, recognizer }
+    let opts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id, aid, recognizer, genre: dg_genre.clone(), style: dg_style.clone(), year: dg_year.clone() }
     let lookup: DgLookup = try { dg_lookup(mut gate, token, canon.clone(), opts)? } catch {
         e => return emit_error("discogs", .Some(file.clone()), e.code.clone(), e.message.clone()),
     }
@@ -739,6 +743,9 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
     }
     let dg_token: Option<str> = .None
     let dg_interval: u64 = DG_DEFAULT_INTERVAL_MS
+    let dg_genre: str = ""
+    let dg_style: str = ""
+    let dg_year: str = ""
     if want_discogs {
         let opts: Option<DiscogsOpts> = m.discogs.clone()
         let t: str = try { resolve_discogs_token(.None, opts)? } catch {
@@ -749,6 +756,18 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
             .Some(o) => {
                 match o.interval_ms {
                     .Some(ms) => dg_interval = ms,
+                    .None => (),
+                }
+                match o.genre {
+                    .Some(v) => dg_genre = v,
+                    .None => (),
+                }
+                match o.style {
+                    .Some(v) => dg_style = v,
+                    .None => (),
+                }
+                match o.year {
+                    .Some(v) => dg_year = v,
                     .None => (),
                 }
             },
@@ -819,7 +838,19 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
                     },
                 }
             }
-            let lopts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id: m.operations[i].discogs_release_id, aid, recognizer }
+            let item_genre: str = match m.operations[i].discogs_genre.clone() {
+                .Some(v) => v,
+                .None => dg_genre.clone(),
+            }
+            let item_style: str = match m.operations[i].discogs_style.clone() {
+                .Some(v) => v,
+                .None => dg_style.clone(),
+            }
+            let item_year: str = match m.operations[i].discogs_year.clone() {
+                .Some(v) => v,
+                .None => dg_year.clone(),
+            }
+            let lopts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id: m.operations[i].discogs_release_id, aid, recognizer, genre: item_genre, style: item_style, year: item_year }
             let lookup: DgLookup = try { dg_lookup(mut gate, token, seed.clone(), lopts)? } catch {
                 e => return emit_error("batch", .Some(item_file.clone()), e.code.clone(), e.message.clone()),
             }
@@ -915,10 +946,12 @@ fn usage_text() -> str {
     s.push("\n  batch MANIFEST                                 apply manifest operations")
     s.push("\n  discogs FILE [--token T] [--interval-ms N] [--release-id ID]")
     s.push("\n      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]")
-    s.push("\n      [--recognizer-cmd CMD] [--dry-run] [--force] [--no-backup]")
+    s.push("\n      [--recognizer-cmd CMD] [--discogs-genre GENRE] [--discogs-style STYLE] [--discogs-year YEAR]")
+    s.push("\n      [--dry-run] [--force] [--no-backup]")
     s.push("\n      look up the release on Discogs and fill empty fields (token: --token, discogs.token, or DISCOGS_TOKEN)")
     s.push("\n      --release-id pins a Discogs release; --acoustid runs an fpcalc/AcoustID preflight")
     s.push("\n      --recognizer-cmd runs CMD FILE as a secondary recognizer fallback")
+    s.push("\n      --discogs-genre/style/year narrow every Discogs search pass")
     s.push("\n")
     s
 }
@@ -1011,6 +1044,9 @@ pub fn main() -> u8 {
             let fpcalc: Option<str> = .None
             let min_score: f64 = AID_DEFAULT_MIN_SCORE
             let recognizer_cmd: Option<str> = .None
+            let dg_genre: str = ""
+            let dg_style: str = ""
+            let dg_year: str = ""
             let i: u64 = 1u64
             while i < args.len() {
                 let a: str = args[i].clone()
@@ -1082,6 +1118,24 @@ pub fn main() -> u8 {
                     }
                     recognizer_cmd = .Some(args[i + 1u64].clone())
                     i += 2u64
+                } else if a == "--discogs-genre" {
+                    if i + 1u64 >= args.len() {
+                        return emit_error("discogs", file.clone(), "bad_request", "--discogs-genre requires a value")
+                    }
+                    dg_genre = args[i + 1u64].clone()
+                    i += 2u64
+                } else if a == "--discogs-style" {
+                    if i + 1u64 >= args.len() {
+                        return emit_error("discogs", file.clone(), "bad_request", "--discogs-style requires a value")
+                    }
+                    dg_style = args[i + 1u64].clone()
+                    i += 2u64
+                } else if a == "--discogs-year" {
+                    if i + 1u64 >= args.len() {
+                        return emit_error("discogs", file.clone(), "bad_request", "--discogs-year requires a value")
+                    }
+                    dg_year = args[i + 1u64].clone()
+                    i += 2u64
                 } else if a.starts_with("--") {
                     return emit_error("discogs", file.clone(), "bad_request", "unknown option")
                 } else {
@@ -1098,7 +1152,7 @@ pub fn main() -> u8 {
                 .Some(f) => f,
                 .None => return usage(),
             }
-            return cmd_discogs(file, token, interval_ms, dry, force, no_backup, release_id, acoustid, aid_key, fpcalc, min_score, recognizer_cmd)
+            return cmd_discogs(file, token, interval_ms, dry, force, no_backup, release_id, acoustid, aid_key, fpcalc, min_score, recognizer_cmd, dg_genre, dg_style, dg_year)
         }
         emit_error(command, .None, "bad_request", "unknown command")
     }

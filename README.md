@@ -16,7 +16,7 @@ If `clang.exe` is not on `PATH`, point Blood at it:
 BLOOD_CC="C:\path\to\llvm\bin\clang.exe" blood build
 ```
 
-`blood check`, `blood lint`, and `blood test --engine vm` also work; the VM engine runs the unit tests without a C toolchain.
+`blood check`, `blood lint`, and `blood test --engine vm` also work; the VM engine runs most unit tests without a C toolchain. The `dg_lookup` tests stub host HTTP services, so they are refused on the VM — run the full suite with `BLOOD_CC=<clang> blood test`. Run `bloodtag --help` for the CLI usage summary.
 
 ## Usage
 
@@ -27,14 +27,16 @@ bloodtag set FILE [--dry-run] [--force] [--no-backup]
 bloodtag batch MANIFEST
 bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
                      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]
-                     [--recognizer-cmd CMD] [--dry-run] [--force] [--no-backup]
+                     [--recognizer-cmd CMD] [--discogs-genre GENRE]
+                     [--discogs-style STYLE] [--discogs-year YEAR]
+                     [--dry-run] [--force] [--no-backup]
 ```
 
 - `get` — parse the file and return canonical fields, raw metadata summary, unsupported frames/fields, warnings, format/version, and ID3v1 presence.
 - `validate` — same parse/validation as `get` without modifying anything; intended as an agent preflight check.
 - `set` — read a JSON patch object from stdin, apply it, write safely, re-parse and verify, and return the resulting metadata.
 - `batch` — read a manifest JSON file describing multiple `set` operations; all operations are validated before any write.
-- `discogs` — look the file up on the Discogs API, score candidate releases, and fill *empty* canonical fields from the best match (see below). Optional `--acoustid` runs an `fpcalc`/AcoustID fingerprint preflight first; `--recognizer-cmd` adds a secondary audio-recognizer fallback; `--release-id` pins a release directly.
+- `discogs` � look the file up on the Discogs API, score candidate releases, and fill *empty* canonical fields from the best match (see below). Optional `--acoustid` runs an `fpcalc`/AcoustID fingerprint preflight first; `--recognizer-cmd` adds a secondary audio-recognizer fallback; `--discogs-genre`/`--discogs-style`/`--discogs-year` narrow searches for genre-specific crates; `--release-id` pins a release directly.
 
 ## JSON contract
 
@@ -77,12 +79,14 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
   "operations": [
     { "file": "a.mp3", "patch": { "title": "A" } },
     { "file": "b.flac", "patch": { "artist": "B" }, "discogs": true,
-      "discogs_release_id": 12345, "acoustid": true, "recognizer": true }
+      "discogs_release_id": 12345, "acoustid": true, "recognizer": true,
+      "discogs_genre": "House", "discogs_style": "Deep House", "discogs_year": "1994" }
   ],
   "dry_run": false,
   "force": false,
   "no_backup": false,
-  "discogs": { "token": "...", "interval_ms": 1100 },
+  "discogs": { "token": "...", "interval_ms": 1100,
+               "genre": "Electronic", "style": "Techno", "year": "1992" },
   "acoustid": { "api_key": "...", "fpcalc": "fpcalc", "min_score": 0.8 },
   "recognizer": { "cmd": "python", "args": ["tools/shazam_recognizer.py"] }
 }
@@ -91,7 +95,7 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
 - `discogs: true` on an operation runs a Discogs lookup for that file during the validation phase; fields the lookup fills that are empty in the file's tags are applied *before* the explicit `patch`, so the patch always wins on conflicts.
 - `discogs_release_id` pins the lookup to one Discogs release, skipping `/database/search`.
 - `acoustid: true` on an operation (together with `discogs: true`) runs the AcoustID preflight for that file before matching.
-- `discogs.token` is optional when `DISCOGS_TOKEN` is set in the environment. `discogs.interval_ms` overrides the default 1100 ms minimum spacing between API calls.
+- `discogs.token` is optional when `DISCOGS_TOKEN` is set in the environment. `discogs.interval_ms` overrides the default 1100 ms minimum spacing between API calls. Optional top-level `discogs.genre`, `discogs.style`, and `discogs.year` narrow every Discogs search pass for the batch; per-item `discogs_genre`, `discogs_style`, and `discogs_year` override them (use an empty override value to disable a top-level filter for one item). Omit them for unfiltered searches.
 - `acoustid.api_key` is optional when `ACOUSTID_API_KEY` is set (or `--acoustid-key` on the CLI). `acoustid.fpcalc` overrides the `fpcalc` binary path; `acoustid.min_score` sets the minimum AcoustID score (default 0.80).
 - Top-level `recognizer.cmd` configures a secondary recognizer run as `<cmd> [args...] <FILE>` with a 60 second timeout. It is enabled by default for Discogs items when AcoustID is absent, misses, or conflicts; per-item `"recognizer": false` opts out and `"recognizer": true` requests it explicitly.
 
@@ -145,7 +149,7 @@ Success:
 
 `filled` lists the canonical fields the lookup actually set (i.e. ones that were empty). `confidence` is a 0-100 score with `confidence_level` `"high"`/`"medium"`/`"low"`; `source` is `"discogs"`, `"acoustid+discogs"`, `"acoustid"`, `"recognizer+discogs"`, `"recognizer"`, or `"pinned"` (`--release-id` / `discogs_release_id`). `candidates` lists the top-ranked releases considered, best first.
 
-**Low-confidence guard:** unless `--dry-run` or `--force` is given, a match with `track: null` (when a title was provided) or `confidence_level: "low"` fails with `code: "unsafe"` (exit 3) instead of writing. `--dry-run` still returns the full match, candidates, and warnings so the best release can be pinned via `--release-id`.
+**Low-confidence guard:** unless `--dry-run` or `--force` is given, a match with `track: null` (when a title was provided) or `confidence_level: "low"` fails with `code: "unsafe"` (exit 3) instead of writing. A direct `source: "recognizer"` result backed by confidence >=0.80 and non-empty recognizer artist/title is exempt from the `track: null` part of that guard because there is no Discogs release to match; low-confidence or incomplete recognizer results remain guarded. `--dry-run` still returns the full match, candidates, and warnings so the best release can be pinned via `--release-id`.
 
 Failure:
 
@@ -169,14 +173,16 @@ Failure:
 `bloodtag discogs FILE` searches the [Discogs API](https://www.discogs.com/developers) for the file's release and fills metadata fields that are currently empty. It never overwrites existing values. Placeholder values count as empty for backfill: genre values `"Other"`, `"Unknown"`, and `"None"` (case-insensitive), zero dates/years (`"0"`, `"0000"`), and generic CD-rip titles such as `Track 08`/`audiotrack 17`, plus any title still ending in `.mp3` or `.flac`.
 
 - **Token:** Discogs requires a personal access token. Provide it via `--token`, the `DISCOGS_TOKEN` environment variable, or `discogs.token` in a batch manifest.
-- **Search:** uses `album_artist`/`artist` plus `album` when present; otherwise `artist` plus `track` (title). Discovery uses a rate-gated fallback ladder aimed at vinyl/12-inch singles: (1) structured search with trailing mix/version parentheses stripped from the search title while the full title is retained for tracklist scoring, (2) for albumless files, `release_title=<base title>` (+ artist when known), and (3) free-text `q=` searches with and then without the mix descriptor. The ladder stops as soon as a pass yields a real tracklist match with non-low confidence. `/database/search` hits are scored on artist alignment (exact normalized match beats token containment � an exact `"Fire"` credit outranks `"Earth, Wind & Fire"` releases that contain the track), then the top candidates (up to 5 per pass) are fetched and re-scored on artist match, tracklist match (exact title + mix descriptor > base title > no match), and audio-duration proximity. Earliest year is a tiebreak among verified matches; when score and year also tie, the smaller `duration_diff_s` wins.
+- **Search:** uses `album_artist`/`artist` plus `album` when present; otherwise `artist` plus `track` (title). Discovery uses a rate-gated fallback ladder aimed at vinyl/12-inch singles: (1) structured search with trailing mix/version parentheses stripped from the search title while the full title is retained for tracklist scoring, (2) for albumless files, `release_title=<base title>` (+ artist when known), and (3) free-text `q=` searches with and then without the mix descriptor. The ladder stops as soon as a pass yields a real tracklist match with non-low confidence. `/database/search` hits are scored on artist alignment (exact normalized match beats token containment — an exact `"Fire"` credit outranks `"Earth, Wind & Fire"` releases that contain the track), then the top candidates (up to 5 per pass) are fetched and re-scored on artist match, tracklist match (exact title + mix descriptor > base title > no match), and audio-duration proximity. Earliest year is a tiebreak among verified matches; when score and year also tie, the smaller `duration_diff_s` wins.
 - **Normalization:** track matching ignores punctuation (`"Damn It"` matches `"Damn' It"`), preserves mix/version descriptors (`(Fly Version)`, `(Club Mix)`), and Discogs ` (N)` disambiguation suffixes are stripped from artist names. `disc_number`/`disc_total` are only written for multi-disc releases. Numeric ID3 genre references in `TCON` (for example `(31)` or `(17)Rock`) are decoded using the standard ID3v1/Winamp genre table before matching/backfill.
+- **DJ/ripper title cleanup:** before constructing search queries and scoring tracklist titles, bloodtag internally strips common DJ filename debris: leading BPM + Camelot prefixes (`150 - 3A - ...`, `130 5A ...`), leading track/vinyl positions (`031_`, `208 - `, `08-`, `A1 - `, `B02-`), trailing `.mp3`/`.flac` extensions, duplicate copy markers such as `(1)`, `(unknown mix)`/`(unknown)`, domain/ripper tags such as `(0daymusic.org)`, and bracketed ripper stamps. Musical descriptors such as `(Extended Mix)`, `(Vocal Version)`, `(Club Mix)`, and `(Fly Version)` are preserved for mix-aware track scoring. This cleanup is search-only metadata normalization and does not overwrite a non-placeholder existing `title` tag.
+- **Optional search filters:** `--discogs-genre GENRE`, `--discogs-style STYLE`, and `--discogs-year YEAR` (or batch `discogs.genre`/`style`/`year`, with per-item `discogs_genre`/`discogs_style`/`discogs_year` overrides) append non-empty `genre=`, `style=`, and `year=` parameters to every `/database/search` fallback request. They are useful when tagging a genre-specific crate or disambiguating common titles; when omitted, search behavior is unchanged. The year string is passed through to Discogs (for example `1992`, or a range such as `1990-1995` when supported by the API).
 - **Release pinning:** `--release-id ID` (or `"discogs_release_id"` in a batch item) skips the search and fetches `/releases/{id}` directly.
 - **Release data:** `title` from the matched tracklist title (falling back to the AcoustID title when no tracklist row matches), `artist`/`album_artist` from release artists, `album` from the release title, `date`/`year` from `released` (falling back to the integer `year`), `genre` from `styles` (or `genres`), `comment` from the first label catno, and `track_number`/`track_total`/`disc_number`/`disc_total` from the matched tracklist position (matched by normalized title over the flat `tracklist`; disc assignment uses `disc-track` positions, vinyl side letters, numeric restarts, and `Disc N`/`CD N` headings, with disc totals derived from audio `formats`).
 - **Rate limit:** API calls are spaced at least `interval_ms` apart (default 1100 ms, under Discogs' 60 req/min). A successful lookup usually costs one search plus up to five release fetches; fallback passes can add searches and release fetches, so do not parallelize or shorten the interval for bulk runs.
 - **AcoustID preflight:** `--acoustid` (CLI) or `"acoustid": true` + top-level `"acoustid"` options (batch) runs `fpcalc -json FILE` (install Chromaprint's `fpcalc`, or pass `--fpcalc`/`"fpcalc"`), queries `api.acoustid.org` (<=3 req/s) with recording sources/durations requested, and ranks *all* recordings on results above `min_score` (default 0.80). Ranking uses linkage `sources`, closeness of recording duration to the `fpcalc` duration, and agreement with non-placeholder existing/patch artist/title hints. Non-compilation releasegroups are preferred, and a confident non-conflicting hit can resolve a Discogs release pin through the MusicBrainz release's `url-rels`. If only a compilation releasegroup is available, bloodtag skips the compilation pin/album while seeding Discogs so the original single/album year can win; the compilation metadata is kept only as an AcoustID fallback when Discogs finds nothing. With no confident AcoustID hit it falls back to the text search with a warning; with no Discogs match at all it can fill empty fields from AcoustID metadata (`source: "acoustid"`). Key via `--acoustid-key`, `"api_key"`, or `ACOUSTID_API_KEY`.
 - **AcoustID conflict guard:** if recordings attached to the matched fingerprint disagree on both normalized artist and normalized title (for example `AC/DC - Big Balls` versus `Tia Carrere - Ballroom Blitz` in one poisoned cluster), bloodtag emits an `acoustid: conflicting recordings on fingerprint (...)` warning, skips the MusicBrainz-to-Discogs pin, caps confidence to low, and the normal unsafe guard refuses non-dry-run writes unless `--force` is used. `--dry-run` still returns the warning and candidates. Multiple rows for the same normalized artist/title (album and single versions of one song) are not conflicts.
-- **Secondary recognizer fallback:** `--recognizer-cmd CMD` (or top-level batch `"recognizer": { "cmd": ..., "args": [...] }`) runs `CMD FILE` / `<cmd> [args...] <FILE>` with a 60 second timeout when AcoustID is not requested, has no confident match, or is conflicting. The command must print a JSON object such as `{ "artist": "Surf Punks", "title": "Ballroom Blitz", "album": "", "confidence": 0.95 }` on stdout; all fields are optional. Empty/missing artist+title, invalid JSON, launch failure, or a non-zero exit is a non-fatal no-match warning. A successful hit seeds Discogs instead of the missing/conflicting AcoustID evidence (`source: "recognizer+discogs"`), or fills empty fields directly when Discogs finds nothing (`source: "recognizer"`).
+- **Secondary recognizer fallback:** `--recognizer-cmd CMD` (or top-level batch `"recognizer": { "cmd": ..., "args": [...] }`) runs `CMD FILE` / `<cmd> [args...] <FILE>` with a 60 second timeout when AcoustID is not requested, has no confident match, or is conflicting. The command must print a JSON object such as `{ "artist": "Sadhana Sargam", "title": "Saat Samundar Paar, Pt. 1", "album": "Vishwatma", "genre": "Bollywood", "year": "1991", "date": "1991", "confidence": 0.95 }` on stdout; all fields are optional. `date` may be `YYYY` or `YYYY-MM-DD`; a four-digit `year` is derived from `date` when needed, `date` is set to a valid year-only value, and zero placeholders (`"0"`/`"0000"`) or malformed years are ignored. Empty/missing artist+title, invalid JSON, launch failure, or a non-zero exit is a non-fatal no-match warning. A successful hit seeds Discogs instead of the missing/conflicting AcoustID evidence (`source: "recognizer+discogs"`), or fills empty/placeholder artist/title/album/genre/date/year fields directly when Discogs finds nothing (`source: "recognizer"`). With a Discogs release match, Discogs genre/date/year win when present and recognizer values fill those fields only when Discogs omits them. A high-confidence (>=0.80) recognizer hit with artist and title is not unsafe merely because Discogs has no release; it carries the non-fatal warning `discogs: no matching release; using recognizer metadata`. When Discogs does match the track, that high-confidence recognizer evidence also boosts confidence even if multi-artist credit strings are formatted differently.
 - **Generic rip titles:** a bare `Track NN`/`audiotrack NN` title is not trusted as a confident text match when no artist or real AcoustID title is available; confidence is capped to low and the write is unsafe by default. When AcoustID or the secondary recognizer provides a real title, that title is used for the Discogs tracklist match and can replace the placeholder title.
 - **Safety:** writes go through the same backup/verify pipeline as `set`; `--dry-run` shows the planned patch, match, and candidates without writing.
 
@@ -202,8 +208,8 @@ Failure:
 
 - `main.blood` — CLI dispatch, JSON envelopes, safe-write pipeline, batch orchestration
 - `discogs.blood` — Discogs API client, rate gate, candidate scoring/ranking, release matching, empty-field patch building
-- `acoustid.blood` - fpcalc fingerprinting, AcoustID recording ranking/conflict detection, MusicBrainz-to-Discogs release resolution
-- `recognizer.blood` - pluggable external recognizer process hook and stdout JSON parsing
+- `acoustid.blood` — fpcalc fingerprinting, AcoustID recording ranking/conflict detection, MusicBrainz-to-Discogs release resolution
+- `recognizer.blood` — pluggable external recognizer process hook and stdout JSON parsing
 - `model.blood` — canonical fields, patch/manifest/response types, error codes
 - `bin.blood` — endian/synchsafe/UTF-8/Latin-1 primitives
 - `mp3.blood` — ID3v2 parse/write, ID3v1 sync
@@ -211,3 +217,5 @@ Failure:
 - `tags.blood` — canonical mapping and patch application
 - `bloodtag_tests.blood` — unit tests (`blood test --engine vm`)
 - `schemas/` — JSON Schema documents for agent contracts
+- `okf/` — OKF v0.3 knowledge bundle for agent consumers (commands, contract, internals, playbooks)
+- `.devin/skills/bloodtag/` — agent skill describing bloodtag usage

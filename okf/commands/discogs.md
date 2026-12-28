@@ -11,7 +11,9 @@ generated: { by: devin/swe-2-flash, at: "2026-12-27T07:35:00Z" }
 ```
 bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
                      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]
-                     [--recognizer-cmd CMD] [--dry-run] [--force] [--no-backup]
+                     [--recognizer-cmd CMD] [--discogs-genre GENRE]
+                     [--discogs-style STYLE] [--discogs-year YEAR]
+                     [--dry-run] [--force] [--no-backup]
 ```
 
 Supports the same write flags as [set](set.md). The Discogs token comes from
@@ -69,6 +71,29 @@ the normal safety guard refuses the write. When AcoustID supplies a real title,
 bloodtag uses that title -- not `Track NN` -- for the Discogs tracklist match
 and title backfill.
 
+# DJ/ripper title cleanup
+
+Before building search queries or scoring tracklist titles, bloodtag internally
+cleans common DJ filename debris without overwriting a non-placeholder stored
+`title` tag. It strips leading BPM + Camelot prefixes (`150 - 3A - ...`,
+`130 5A ...`), leading track/vinyl positions (`031_`, `208 - `, `08-`,
+`A1 - `, `B02-`), trailing `.mp3`/`.flac` extensions, duplicate copy markers
+such as `(1)`, `(unknown mix)`/`(unknown)`, domain tags such as
+`(0daymusic.org)`, and bracketed ripper stamps. Musical mix/version
+descriptors such as `(Extended Mix)`, `(Vocal Version)`, `(Club Mix)`, and
+`(Fly Version)` are preserved for mix-aware tracklist scoring.
+
+# Optional search filters
+
+`--discogs-genre GENRE`, `--discogs-style STYLE`, and `--discogs-year YEAR`
+append non-empty `genre=`, `style=`, and `year=` parameters to every
+`/database/search` fallback request. Batch manifests accept the same values as
+top-level `discogs.genre`, `discogs.style`, and `discogs.year`, with optional
+per-item `discogs_genre`, `discogs_style`, and `discogs_year` overrides. These filters
+are useful for genre-specific crates and ambiguous common titles. When omitted,
+search behavior is unchanged; `year` is passed through to Discogs as supplied
+(for example `1992`, or `1990-1995` when supported by the API).
+
 # Release pinning
 
 `--release-id ID` (or `"discogs_release_id"` on a batch item) skips
@@ -84,9 +109,12 @@ The response's `discogs` object includes `confidence` (0–100),
 — the ranked releases considered. Unless `--dry-run` or `--force` is given,
 a match with `track: null` (when a title was provided) or
 `confidence_level: "low"` fails with `code: "unsafe"` (exit 3) rather than
-writing a bad match. Generic rip titles are capped to low confidence when
-there is no artist or real AcoustID title behind them. `--dry-run` always
-returns the full match, candidates, and warnings for inspection.
+writing a bad match. A direct `source: "recognizer"` result backed by
+confidence >=0.80 and non-empty artist/title is exempt from the `track: null`
+part of that guard because there is no Discogs release to match. Generic rip
+titles are capped to low confidence when there is no artist or real AcoustID
+title behind them. `--dry-run` always returns the full match, candidates, and
+warnings for inspection.
 
 # AcoustID preflight
 
@@ -126,14 +154,32 @@ interpreter and script can be supplied; per-item `"recognizer": false` opts
 out. The recognizer's stdout contract is a JSON object such as:
 
 ```json
-{ "artist": "Surf Punks", "title": "Ballroom Blitz", "album": "", "confidence": 0.95 }
+{
+  "artist": "Sadhana Sargam",
+  "title": "Saat Samundar Paar, Pt. 1",
+  "album": "Vishwatma",
+  "genre": "Bollywood",
+  "year": "1991",
+  "date": "1991",
+  "confidence": 0.95
+}
 ```
 
-All fields are optional. Empty/missing artist+title, invalid JSON, launch
-failure, or non-zero exit is a non-fatal no-match warning. A successful hit
-takes precedence over missing/conflicting AcoustID evidence, seeds the
-Discogs search (`source: "recognizer+discogs"`), or fills empty fields
-directly when Discogs finds nothing (`source: "recognizer"`).
+All fields are optional. `date` may be `YYYY` or `YYYY-MM-DD`; a four-digit
+`year` is derived from `date` when needed, `date` is set to a valid year-only
+value, and zero placeholders (`"0"`/`"0000"`) or malformed years are ignored.
+Empty/missing artist+title, invalid JSON, launch failure, or non-zero exit is
+a non-fatal no-match warning. A successful hit takes precedence over
+missing/conflicting AcoustID evidence, seeds the Discogs search (`source:
+"recognizer+discogs"`), or fills empty/placeholder artist/title/album/
+genre/date/year fields directly when Discogs finds nothing (`source:
+"recognizer"`). With a Discogs release match, Discogs genre/date/year win
+when present and recognizer values fill those fields only when Discogs omits
+them. A high-confidence (>=0.80) hit with artist and title is not unsafe
+merely because Discogs has no release; it emits the non-fatal warning
+`discogs: no matching release; using recognizer metadata`. When Discogs does
+match the track, high-confidence recognizer evidence boosts confidence even
+if multi-artist credit strings are formatted differently.
 
 # Rate limit
 

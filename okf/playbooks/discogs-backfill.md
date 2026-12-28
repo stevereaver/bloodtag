@@ -41,10 +41,24 @@ generate a personal access token) rather than guessing.
   ` (N)` disambiguation suffixes from artist names, and uses the file's audio
   duration (MP3 frame/Xing or CBR fallback, FLAC STREAMINFO) against Discogs
   track durations as a scoring signal.
+- Before search/matching, DJ and ripper title noise is normalized internally:
+  BPM + Camelot prefixes (`150 - 3A -`, `130 5A`), numeric/vinyl positions
+  (`031_`, `208 -`, `08-`, `A1 -`, `B02-`), trailing audio extensions,
+  duplicate `(1)` markers, unknown-mix markers, domain tags, and bracketed
+  ripper stamps are removed. Musical descriptors such as `(Extended Mix)`,
+  `(Vocal Version)`, `(Club Mix)`, and `(Fly Version)` remain available for
+  mix-aware scoring. This does not overwrite a non-placeholder title tag.
+- `--discogs-genre`, `--discogs-style`, and `--discogs-year` (or batch
+  `discogs.genre`/`style`/`year`, or per-item `discogs_genre`/`discogs_style`/`discogs_year`
+  overrides) append those non-empty filters to every
+  `/database/search` fallback request, narrowing genre-specific crates and
+  ambiguous titles. Empty/omitted filters preserve the old unfiltered search.
 - `"discogs_release_id"` / `--release-id` pins a release and skips the
   search; use it after inspecting `candidates` in a dry run.
 - Unless `--dry-run`/`--force`, a `track: null` match (with a known title) or
-  `confidence_level: "low"` fails with `code: "unsafe"` (exit 3). A generic
+  `confidence_level: "low"` fails with `code: "unsafe"` (exit 3). A direct
+  `source: "recognizer"` result with confidence >=0.80 and artist+title is
+  exempt from the `track: null` guard because there is no Discogs release. A generic
   `Track NN`/`audiotrack NN` title with no artist and no real AcoustID title is
   capped to low confidence, so coincidental tracks literally named `Track NN`
   cannot auto-write. When AcoustID supplies a real title, that title is used
@@ -64,9 +78,15 @@ generate a personal access token) rather than guessing.
   `--acoustid-key`, `ACOUSTID_API_KEY`, or `"acoustid": { "api_key": ... }`.
 - `--recognizer-cmd` / top-level batch `"recognizer"` plugs in a secondary
   recognizer (Shazam/`shazamio`, ACRCloud, AudD, or any CLI matching the JSON
-  stdout contract). It runs when AcoustID is absent, misses, or conflicts; a
-  successful artist/title takes precedence over the bad/missing AcoustID seed
-  and reports `source: "recognizer+discogs"` or `"recognizer"`.
+  stdout contract). In addition to `artist`/`title`/`album`/`confidence`, it
+  may return `genre`, `year`, and `date` strings; `YYYY-MM-DD` dates supply
+  the four-digit year, valid year-only values also become `date`, and zero
+  placeholders are ignored. The hook runs when AcoustID is absent, misses, or
+  conflicts; a successful artist/title takes precedence over the bad/missing
+  AcoustID seed and reports `source: "recognizer+discogs"` or `"recognizer"`.
+  Recognizer genre/date/year are fallback metadata: Discogs release values
+  win when present, while the recognizer fills them when Discogs omits them
+  or has no release.
 - Release data maps to canonical fields: matched tracklist title → `title`
   (falling back to the AcoustID title when no tracklist row matches), artists →
   `artist`/`album_artist`, release title → `album`, `released` (fallback integer
@@ -105,4 +125,5 @@ generate a personal access token) rather than guessing.
    `fpcalc` and an AcoustID key), optionally with `--recognizer-cmd` as a
    fallback for AcoustID misses or poisoned conflicting clusters.
 4. For many files, build a batch manifest with `"discogs": true` per item and
-  `discogs.token`/`interval_ms` at the top level; dry-run a sample first.
+   `discogs.token`/`interval_ms` (plus optional crate `genre`/`style`/`year`
+   filters) at the top level; dry-run a sample first.

@@ -6,3 +6,5 @@
 * **2026-12-27 compatibility update**: Documented ID3v2.2 read/upgrade semantics (including dropped unmappable three-character frames) and the Discogs vinyl fallback ladder, duration tie-break, and compilation-aware AcoustID seeding.
 * **2026-12-27 real-world compatibility update**: Documented zero-placeholder year normalization, leading-zero MP3 frame-sync scanning, ID3 numeric genre decoding, placeholder backfill values, and safe handling of generic `Track NN` rip titles.
 * **2026-12-27 AcoustID conflict hardening**: Documented multi-recording AcoustID ranking, poisoned-cluster conflict warnings/low-confidence guards, and the pluggable secondary recognizer fallback contract.
+* **2026-12-28 recognizer metadata contract**: Documented optional recognizer `genre`/`year`/`date`, date-year normalization, no-release backfill warnings, Discogs fallback precedence, and high-confidence recognizer match boosting.
+* **2026-12-28 DJ crate search update**: Documented DJ/ripper title cleanup for Discogs search and optional CLI/batch `genre`/`style`/`year` search filters.

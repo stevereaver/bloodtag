@@ -23,12 +23,14 @@ sources:
   "operations": [
     { "file": "a.mp3", "patch": { "title": "A" } },
     { "file": "b.flac", "patch": {}, "discogs": true,
-      "discogs_release_id": 12345, "acoustid": true, "recognizer": true }
+      "discogs_release_id": 12345, "acoustid": true, "recognizer": true,
+      "discogs_genre": "House", "discogs_style": "Deep House", "discogs_year": "1994" }
   ],
   "dry_run": false,
   "force": false,
   "no_backup": false,
-  "discogs": { "token": "...", "interval_ms": 1100 },
+  "discogs": { "token": "...", "interval_ms": 1100,
+               "genre": "Electronic", "style": "Techno", "year": "1992" },
   "acoustid": { "api_key": "...", "fpcalc": "fpcalc", "min_score": 0.8 },
   "recognizer": { "cmd": "python", "args": ["tools/shazam_recognizer.py"] }
 }
@@ -48,6 +50,11 @@ sources:
 - `discogs.token` — optional when `DISCOGS_TOKEN` is set in the environment.
 - `discogs.interval_ms` — overrides the default 1100 ms minimum spacing
   between Discogs API calls.
+- `discogs.genre` / `discogs.style` / `discogs.year` � optional crate-level
+  search filters appended as `genre=`, `style=`, and `year=` query parameters
+  to every Discogs search fallback pass. Per-item `discogs_genre`,
+  `discogs_style`, and `discogs_year` override them (an empty override string
+  disables a top-level filter for that item). Omit them for unfiltered searches.
 - `acoustid.api_key` — optional when `ACOUSTID_API_KEY` is set in the
   environment.
 - `acoustid.fpcalc` — path to the `fpcalc` binary (default: `fpcalc` on
@@ -60,7 +67,9 @@ sources:
   it explicitly.
 - `recognizer.cmd` / `recognizer.args` — top-level secondary recognizer hook,
   run as `<cmd> [args...] <FILE>` with a 60 second timeout. It must print the
-  recognizer JSON contract documented by [bloodtag discogs](../commands/discogs.md).
+  recognizer JSON contract documented by [bloodtag discogs](../commands/discogs.md),
+  which accepts optional `artist`, `title`, `album`, `genre`, `year`, `date`,
+  and `confidence` fields.
 
 # Ordering guarantee
 

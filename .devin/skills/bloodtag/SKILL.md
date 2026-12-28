@@ -27,7 +27,9 @@ bloodtag set FILE [--dry-run] [--force] [--no-backup]
 bloodtag batch MANIFEST [--dry-run equivalent via manifest flags]
 bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
                      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]
-                     [--recognizer-cmd CMD] [--dry-run] [--force] [--no-backup]
+                     [--recognizer-cmd CMD] [--discogs-genre GENRE]
+                     [--discogs-style STYLE] [--discogs-year YEAR]
+                     [--dry-run] [--force] [--no-backup]
 ```
 
 - `get` / `validate` — parse and report canonical `fields`, `pictures` (metadata
@@ -70,10 +72,12 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
   "operations": [
     { "file": "a.mp3", "patch": { "title": "A" } },
     { "file": "b.flac", "patch": {}, "discogs": true,
-      "discogs_release_id": 12345, "acoustid": true, "recognizer": true }
+      "discogs_release_id": 12345, "acoustid": true, "recognizer": true,
+      "discogs_genre": "House", "discogs_style": "Deep House", "discogs_year": "1994" }
   ],
   "dry_run": false, "force": false, "no_backup": false,
-  "discogs": { "token": "...", "interval_ms": 1100 },
+  "discogs": { "token": "...", "interval_ms": 1100,
+               "genre": "Electronic", "style": "Techno", "year": "1992" },
   "acoustid": { "api_key": "...", "fpcalc": "fpcalc", "min_score": 0.8 },
   "recognizer": { "cmd": "python", "args": ["tools/shazam_recognizer.py"] }
 }
@@ -84,8 +88,10 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
 - `"discogs_release_id"` pins the lookup to one release (skips search);
   `"acoustid": true` runs the AcoustID preflight for that item.
 - `discogs.token` falls back to the `DISCOGS_TOKEN` env var; `interval_ms`
-  defaults to 1100. `acoustid.api_key` falls back to `ACOUSTID_API_KEY`;
-  `acoustid.min_score` defaults to 0.80.
+  defaults to 1100. Optional `discogs.genre`/`style`/`year` are crate-level
+  search filters applied to every Discogs search pass; per-item `discogs_genre`,
+  `discogs_style`, and `discogs_year` values override them. `acoustid.api_key`
+  falls back to `ACOUSTID_API_KEY`; `acoustid.min_score` defaults to 0.80.
 - Top-level `recognizer.cmd` runs `<cmd> [args...] <FILE>` (60s timeout) as a
   secondary recognizer. It is enabled by default when configured and AcoustID
   is absent, misses, or conflicts; per-item `"recognizer": false` opts out.
@@ -110,6 +116,20 @@ genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), zero date/year
   title + mix descriptor > base title > no match), and audio-duration
   proximity. Earliest year is a tiebreak among verified matches; tied score and
   year use the smaller `duration_diff_s`.
+- DJ/ripper cleanup before search and track matching strips leading BPM +
+  Camelot prefixes (`150 - 3A -`, `130 5A`), numeric/vinyl positions
+  (`031_`, `208 -`, `08-`, `A1 -`, `B02-`), `.mp3`/`.flac` suffixes, duplicate
+  `(1)` markers, `(unknown mix)`, domain tags such as `(0daymusic.org)`, and
+  bracketed ripper stamps. Musical descriptors such as `(Extended Mix)`,
+  `(Vocal Version)`, `(Club Mix)`, and `(Fly Version)` are preserved for mix
+  scoring. This is internal search normalization only: a non-placeholder title
+  tag is not overwritten merely because it contained DJ noise.
+- `--discogs-genre`, `--discogs-style`, and `--discogs-year` append non-empty
+  `genre=`/`style=`/`year=` parameters to every `/database/search` fallback
+  request. Batch uses top-level `discogs.genre`/`style`/`year` plus optional
+  per-item `discogs_genre`/`discogs_style`/`discogs_year` overrides; omitting them
+  keeps searches unfiltered. Pass `year` through as supplied (for example
+  `1992`, or `1990-1995` when supported by Discogs).
 - Matching is punctuation-insensitive (`"Damn It"` ≈ `"Damn' It"`), preserves
   mix descriptors (`(Fly Version)`), strips ` (N)` artist suffixes, and only
   writes `disc_number`/`disc_total` on multi-disc releases. ID3 numeric genre
@@ -122,7 +142,9 @@ genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), zero date/year
 - **Release pinning:** `--release-id ID` / `"discogs_release_id"` fetches
   `/releases/{id}` directly — use it to pick a lower-ranked `candidates` entry.
 - **Confidence guard:** unless `--dry-run`/`--force`, `track: null` (with a
-  known title) or `confidence_level: "low"` fails `unsafe` (exit 3).
+  known title) or `confidence_level: "low"` fails `unsafe` (exit 3). A direct
+  `source: "recognizer"` result with confidence >=0.80 and artist+title is
+  exempt from the `track: null` guard because there is no Discogs release.
 - **AcoustID:** `--acoustid` (+ `--acoustid-key`/`--fpcalc`/`--min-score`, or
   manifest `"acoustid"`) fingerprints the audio via `fpcalc`, queries
   api.acoustid.org with recording `sources`/`duration`, ranks all recordings
@@ -140,11 +162,18 @@ genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), zero date/year
 - **Secondary recognizer:** `--recognizer-cmd CMD` or batch top-level
   `"recognizer"` runs a user-supplied recognizer when AcoustID is absent,
   misses, or conflicts. Stdout must be JSON like
-  `{ "artist": "Surf Punks", "title": "Ballroom Blitz", "album": "", "confidence": 0.95 }`
-  (all fields optional). Empty artist+title, invalid JSON, launch failure, or
+  `{ "artist": "Sadhana Sargam", "title": "Saat Samundar Paar, Pt. 1", "album": "Vishwatma", "genre": "Bollywood", "year": "1991", "date": "1991", "confidence": 0.95 }`
+  (all fields optional). `YYYY-MM-DD` dates supply the four-digit `year`; a
+  valid year-only value also becomes `date`; `"0"`/`"0000"` and malformed
+  years are ignored. Empty artist+title, invalid JSON, launch failure, or
   non-zero exit is a non-fatal no-match warning. A hit takes precedence over
   missing/conflicting AcoustID evidence and yields `source`:
-  `"recognizer+discogs"` or `"recognizer"`.
+  `"recognizer+discogs"` or `"recognizer"`. Discogs genre/date/year win when
+  present; recognizer genre/date/year fill them when Discogs omits them or
+  has no release. A >=0.80-confidence artist/title hit is not unsafe merely
+  because Discogs has no release, and high-confidence recognizer evidence
+  boosts a matched `recognizer+discogs` track even when multi-artist credit
+  strings differ.
 - Fills: `title` (matched tracklist title, falling back to AcoustID when no
   tracklist row matches), `artist`, `album_artist`, `album`, `date`/`year`
   (from `released`), `genre` (from `styles`, fallback `genres`), `comment`
@@ -187,6 +216,10 @@ async def main():
             "artist": track.subtitle or "",
             "title": track.title or "",
             "album": "",
+            # Optional contract fields; fill them when the recognizer API provides them.
+            "genre": "",
+            "year": "",
+            "date": "",
         }))
 
 asyncio.run(main())
