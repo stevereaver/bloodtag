@@ -1765,6 +1765,10 @@ test "sibling filename parsing detects artist prefixes and musical bases" {
     assert vinyl.artist == ""
     assert vinyl.title == "Just Can't Help Me (Club Mix)"
     assert vinyl.base == "Just Can't Help Me"
+    let scene: SiblingNameInfo = sibling_parse_filename("B02-Out_Of_Order_-_Pump_Me_Up(Pump_The_Mix)-EuroRama.mp3")
+    assert scene.artist == "Out Of Order"
+    assert scene.title == "Pump Me Up (Pump The Mix)"
+    assert scene.base == "Pump Me Up"
     assert discogs_base_title("Song (Don't Do It) (Club Mix)") == "Song (Don't Do It)"
     assert path_file_name("C:\\music\\A1 - Just Can't Help Me (Club Mix).mp3") == "A1 - Just Can't Help Me (Club Mix).mp3"
     assert path_parent_dir("C:\\music\\A1 - Just Can't Help Me (Club Mix).mp3") == "C:\\music"
@@ -1799,6 +1803,35 @@ test "sibling hint infers vinyl mix artist and seeds Discogs" {
         assert lookup.patch.artist == .Some("2 Examples")
         assert lookup.patch.title == .Some("Just Can't Help Me (Club Mix)")
         assert lookup.confidence_level != "low"
+    }
+}
+
+test "sibling hint extracts artist from empty-artist sibling titles" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/title-artist")?
+        let target: str = "/title-artist/A1 - Just Can't Help Me (Club Mix).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        std.sys.Fs.write("/title-artist/A2 - Just Can't Help Me (Underground Mix).mp3", mp3_tag_fixture("2 Examples - Just Can't Help Me (Underground Mix)", ""))?
+        std.sys.Fs.write("/title-artist/B1 - Just Can't Help Me (Incisive Mix).mp3", mp3_tag_fixture("2 Examples - Just Can't Help Me (Incisive Mix)", ""))?
+        let outcome: SiblingHintOutcome = infer_sibling_hint(target, std.Default.default())
+        assert outcome.hint.is_some()
+        let h: SiblingHint = outcome.hint.unwrap_or(SiblingHint { artist: "", title: "", source_file: "" })
+        assert h.artist == "2 Examples"
+        assert h.title == "Just Can't Help Me (Club Mix)"
+    }
+}
+
+test "sibling hint normalizes scene underscores and suffixes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/scene-sibling")?
+        let target: str = "/scene-sibling/B02-Out_Of_Order_-_Pump_Me_Up(Pump_The_Mix)-EuroRama.mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        std.sys.Fs.write("/scene-sibling/B01-Out_Of_Order_-_Pump_Me_Up(H-NRG_Mix)-EuroRama.mp3", mp3_tag_fixture("Pump Me Hard (H-NRG Mix)", "Out Of Order"))?
+        let outcome: SiblingHintOutcome = infer_sibling_hint(target, std.Default.default())
+        assert outcome.hint.is_some()
+        let h: SiblingHint = outcome.hint.unwrap_or(SiblingHint { artist: "", title: "", source_file: "" })
+        assert h.artist == "Out Of Order"
+        assert h.title == "Pump Me Up (Pump The Mix)"
     }
 }
 
