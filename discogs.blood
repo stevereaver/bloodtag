@@ -164,6 +164,13 @@ pub struct DgLookup {
     /// True when `source == "acoustid"` is backed by a confident,
     /// non-conflicting AcoustID artist/title hit.
     pub acoustid_verified: bool = false,
+    /// Set by the caller's local-evidence resolver when audio recognition
+    /// disagrees with a structured filename/tag/sibling claim on both artist
+    /// and title. Discogs lookup itself is transport/scoring only and does not
+    /// know about those local claims.
+    pub local_conflict: bool = false,
+    /// Human-readable local-evidence conflict used in unsafe diagnostics.
+    pub local_conflict_message: str = "",
     pub warnings: Vec<str>,
 }
 

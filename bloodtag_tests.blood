@@ -3274,3 +3274,233 @@ test "m4a rewrite creates missing udta meta hdlr and ilst" {
     }
     assert verify_bytes("m4a", rewritten, c)?
 }
+
+fn dg_stub_empty_terms(terms: DgSearchTerms) needs { http.ClientStubCtrl } {
+    let filters: DgSearchFilters = DgSearchFilters { genre: "", style: "", year: "" }
+    http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: dg_search_path(terms, filters) }, 200, "{\"results\":[]}")
+}
+
+fn dg_stub_empty_ladder(artist: str, title: str) needs { http.ClientStubCtrl } {
+    let base: str = strip_suffix_descriptors(title)
+    if base.len == 0u64 { base = title.clone() }
+    dg_stub_empty_terms(structured_terms(artist.clone(), "", base.clone()))
+    dg_stub_empty_terms(structured_terms(artist.clone(), base.clone(), ""))
+    let mix: str = std.text.trim(mix_part(title))
+    if mix.len > 0u64 {
+        dg_stub_empty_terms(q_terms(free_text_query(artist.clone(), base.clone(), mix)))
+    }
+    dg_stub_empty_terms(q_terms(free_text_query(artist, base, "")))
+}
+
+test "scene hyphenated filenames parse artist title and drop url spam" {
+    let scene1: SiblingNameInfo = sibling_parse_filename("02-justin_michael_and_phonic_funk_ft_maiya-take_me_to_the_sky__underground_mix (0daymusic.org).mp3")
+    assert scene1.artist == "justin michael and phonic funk ft maiya"
+    assert scene1.title == "take me to the sky underground mix"
+    assert scene1.base == "take me to the sky underground mix"
+    let fh1: Option<FilenameHint> = infer_filename_hint("/music/02-justin_michael_and_phonic_funk_ft_maiya-take_me_to_the_sky__underground_mix (0daymusic.org).mp3")
+    assert fh1.is_some()
+    match fh1 {
+        .Some(h) => {
+            assert h.artist == "justin michael and phonic funk ft maiya"
+            assert h.title == "take me to the sky underground mix"
+            assert !h.title.contains("0daymusic")
+        },
+        .None => assert false,
+    }
+
+    let scene2: SiblingNameInfo = sibling_parse_filename("cbe1265-b1-badman & n.d.x-higher than heaven-dj roar mix.mp3")
+    assert scene2.artist == "badman & n.d.x"
+    assert scene2.title == "higher than heaven (dj roar mix)"
+    assert scene2.base == "higher than heaven"
+    let fh2: Option<FilenameHint> = infer_filename_hint("/music/cbe1265-b1-badman & n.d.x-higher than heaven-dj roar mix.mp3")
+    assert fh2.is_some()
+    match fh2 {
+        .Some(h) => {
+            assert h.artist == "badman & n.d.x"
+            assert h.title == "higher than heaven (dj roar mix)"
+        },
+        .None => assert false,
+    }
+}
+
+test "local evidence overlap separates conflicts from covers" {
+    assert local_title_overlap("Get On Up (Fly Version)", "Get On Up")
+    assert local_title_overlap("Ballroom Blitz", "Ballroom Blitz (Extended Mix)")
+    assert !local_title_overlap("Insectia (Radio Edit)", "Get On Up (Fly Version)")
+    assert !local_title_overlap("Love's Gonna Get You", "You Got Fire")
+    assert !local_artist_overlap("Kamikaze Kid, Club Corporation", "GIORGIO PREZIOSO")
+    assert !local_artist_overlap("Surf Punks", "ACDC")
+    assert !local_artist_overlap("Little Milton", "Milton Jones")
+
+    let seed: Canonical = std.Default.default()
+    let fh: FilenameHint = FilenameHint { artist: "GIORGIO PREZIOSO".clone(), title: "Get On Up (Fly Version)".clone(), base: "Get On Up".clone() }
+    let ev: LocalEvidence = collect_local_evidence(seed, "", "", .Some(fh))
+    assert ev.structured
+    assert external_hit_conflicts("Kamikaze Kid, Club Corporation", "Insectia (Radio Edit)", ev.clone())
+    let cover_hint: FilenameHint = FilenameHint { artist: "ACDC".clone(), title: "Ballroom Blitz".clone(), base: "Ballroom Blitz".clone() }
+    let cover_ev: LocalEvidence = collect_local_evidence(seed, "", "", .Some(cover_hint))
+    assert !external_hit_conflicts("Surf Punks", "Ballroom Blitz", cover_ev)
+}
+
+test "resolver verifies conflicting recognizer against filename hint" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/GIORGIO PREZIOSO - Get On Up (Fly Version).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=GIORGIO+PREZIOSO&track=Get+On+Up" }, 200, "{\"results\":[{\"id\":301,\"type\":\"release\",\"title\":\"GIORGIO PREZIOSO - Get On Up\",\"year\":\"1994\"}]}")
+        http.ClientStubCtrl.on_get("/releases/301", 200, "{\"id\":301,\"title\":\"Get On Up\",\"artists\":[{\"name\":\"GIORGIO PREZIOSO\"}],\"released\":\"1994-01-01\",\"tracklist\":[{\"position\":\"A\",\"title\":\"Get On Up (Fly Version)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/301\"}")
+        let seed: Canonical = std.Default.default()
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Kamikaze Kid, Club Corporation".clone(), title: "Insectia (Radio Edit)".clone(), album: "".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let index: SiblingIndex = lazy_sibling_index([])
+        let resolution: LookupResolution = resolve_discogs_lookup(mut gate, "token", target, seed, .None, .None, .None, .Some(rec), "", "", "", false, true, mut index)?
+        assert resolution.lookup.release.id == 301u64
+        assert resolution.lookup.source == "discogs"
+        assert !resolution.lookup.local_conflict
+        assert resolution.lookup.patch.artist == .Some("GIORGIO PREZIOSO")
+        assert resolution.notes.contains("recognizer: hit 'Kamikaze Kid, Club Corporation - Insectia (Radio Edit)' conflicts with local hint 'GIORGIO PREZIOSO - Get On Up (Fly Version)'; verifying local hint on Discogs")
+    }
+}
+
+test "resolver marks unverified conflicting recognizer unsafe" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/Angel Ace - 776 Miles (Arpegia Pres. Fast Distance Remix).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        dg_stub_empty_ladder("Angel Ace", "776 Miles (Arpegia Pres. Fast Distance Remix)")
+        dg_stub_empty_ladder("Dambrg", "Between the waves")
+        let seed: Canonical = std.Default.default()
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Dambrg".clone(), title: "Between the waves".clone(), album: "".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let index: SiblingIndex = lazy_sibling_index([])
+        let resolution: LookupResolution = resolve_discogs_lookup(mut gate, "token", target, seed, .None, .None, .None, .Some(rec), "", "", "", false, true, mut index)?
+        assert resolution.lookup.source == "recognizer"
+        assert resolution.lookup.recognizer_verified
+        assert resolution.lookup.local_conflict
+        assert discogs_unsafe(resolution.lookup.clone(), resolution.title_known.clone())
+        assert unsafe_message(resolution.lookup.clone(), resolution.title_known.clone()).contains("recognizer hit 'Dambrg - Between the waves' conflicts with local hint 'Angel Ace - 776 Miles (Arpegia Pres. Fast Distance Remix)'")
+    }
+}
+
+test "resolver keeps recognizer cover when title agrees with filename" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/ACDC - Ballroom Blitz.mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Surf+Punks&track=Ballroom+Blitz" }, 200, "{\"results\":[{\"id\":21,\"type\":\"release\",\"title\":\"Surf Punks - Ballroom Blitz\",\"year\":\"1982\"}]}")
+        http.ClientStubCtrl.on_get("/releases/21", 200, "{\"id\":21,\"title\":\"Ballroom Blitz\",\"artists\":[{\"name\":\"Surf Punks\"}],\"released\":\"1982-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Ballroom Blitz\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/21\"}")
+        let seed: Canonical = std.Default.default()
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Surf Punks".clone(), title: "Ballroom Blitz".clone(), album: "".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let index: SiblingIndex = lazy_sibling_index([])
+        let resolution: LookupResolution = resolve_discogs_lookup(mut gate, "token", target, seed, .None, .None, .None, .Some(rec), "", "", "", false, true, mut index)?
+        assert resolution.lookup.release.id == 21u64
+        assert resolution.lookup.source == "recognizer+discogs"
+        assert !resolution.lookup.local_conflict
+        assert resolution.lookup.patch.artist == .Some("Surf Punks")
+    }
+}
+
+test "resolver rescues unsafe recognizer match with sibling hint" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/A1 - Just Can't Help Me (Club Mix).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        std.sys.Fs.write("/music/A2 - Just Can't Help Me (Underground Mix).mp3", mp3_tag_fixture("Just Can't Help Me (Underground Mix)", "2 Examples"))?
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Little+Milton&track=Just+Can%27t+Help+Me" }, 200, "{\"results\":[{\"id\":401,\"type\":\"release\",\"title\":\"Little Milton - Just Can't Help Me\",\"year\":\"1970\"}]}")
+        http.ClientStubCtrl.on_get("/releases/401", 200, "{\"id\":401,\"title\":\"Just Can't Help Me\",\"artists\":[{\"name\":\"Little Milton\"}],\"released\":\"1970-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Unrelated Blues\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/401\"}")
+        dg_stub_empty_terms(structured_terms("Little Milton", "Just Can't Help Me", ""))
+        dg_stub_empty_terms(q_terms(free_text_query("Little Milton", "Just Can't Help Me", "")))
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=2+Examples&track=Just+Can%27t+Help+Me" }, 200, "{\"results\":[{\"id\":402,\"type\":\"release\",\"title\":\"2 Examples - Just Can't Help Me\",\"year\":\"1994\"}]}")
+        http.ClientStubCtrl.on_get("/releases/402", 200, "{\"id\":402,\"title\":\"Just Can't Help Me\",\"artists\":[{\"name\":\"2 Examples\"}],\"released\":\"1994-01-01\",\"tracklist\":[{\"position\":\"A1\",\"title\":\"Just Can't Help Me (Club Mix)\",\"type_\":\"track\"},{\"position\":\"A2\",\"title\":\"Just Can't Help Me (Underground Mix)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/402\"}")
+        let seed: Canonical = std.Default.default()
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Little Milton".clone(), title: "Just Can't Help Me".clone(), album: "".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let index: SiblingIndex = lazy_sibling_index([])
+        let resolution: LookupResolution = resolve_discogs_lookup(mut gate, "token", target, seed, .None, .None, .None, .Some(rec), "", "", "", true, true, mut index)?
+        assert resolution.lookup.release.id == 402u64
+        assert resolution.lookup.patch.artist == .Some("2 Examples")
+        assert resolution.notes.contains("sibling_hint: rescued after low-confidence/unsafe primary match; using local hint '2 Examples - Just Can't Help Me (Club Mix)'")
+    }
+}
+
+test "resolver keeps generic filename recognizer fallback safe" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/17 Track 17.mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        dg_stub_empty_ladder("Surf Punks", "Ballroom Blitz")
+        let seed: Canonical = std.Default.default()
+        seed.title = .Some("Track 17")
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Surf Punks".clone(), title: "Ballroom Blitz".clone(), album: "".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let index: SiblingIndex = lazy_sibling_index([])
+        let resolution: LookupResolution = resolve_discogs_lookup(mut gate, "token", target, seed, .None, .None, .None, .Some(rec), "", "", "", true, true, mut index)?
+        assert resolution.lookup.source == "recognizer"
+        assert !resolution.lookup.local_conflict
+        assert !discogs_unsafe(resolution.lookup.clone(), resolution.title_known.clone())
+        assert resolution.lookup.patch.artist == .Some("Surf Punks")
+    }
+}
+
+test "resolver rescues unsafe acoustid match with filename hint" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/031_Pino D'angelo - Evelonpapa Evelonmama.mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=The+Real+Thing&track=Evelonpapa+Evelonmama" }, 200, "{\"results\":[{\"id\":501,\"type\":\"release\",\"title\":\"The Real Thing - Evelonpapa Evelonmama\",\"year\":\"1976\"}]}")
+        http.ClientStubCtrl.on_get("/releases/501", 200, "{\"id\":501,\"title\":\"Evelonpapa Evelonmama\",\"artists\":[{\"name\":\"The Real Thing\"}],\"released\":\"1976-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Unrelated Song\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/501\"}")
+        dg_stub_empty_terms(structured_terms("The Real Thing", "Evelonpapa Evelonmama", ""))
+        dg_stub_empty_terms(q_terms(free_text_query("The Real Thing", "Evelonpapa Evelonmama", "")))
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Pino+D%27angelo&track=Evelonpapa+Evelonmama" }, 200, "{\"results\":[{\"id\":502,\"type\":\"release\",\"title\":\"Pino D'angelo - Evelonpapa Evelonmama\",\"year\":\"1978\"}]}")
+        http.ClientStubCtrl.on_get("/releases/502", 200, "{\"id\":502,\"title\":\"Evelonpapa Evelonmama\",\"artists\":[{\"name\":\"Pino D'angelo\"}],\"released\":\"1978-01-01\",\"tracklist\":[{\"position\":\"A\",\"title\":\"Evelonpapa Evelonmama\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/502\"}")
+        let seed: Canonical = std.Default.default()
+        let aid: AidInfo = AidInfo {
+            artist: "The Real Thing".clone(),
+            title: "Evelonpapa Evelonmama".clone(),
+            album: "".clone(),
+            album_is_compilation: false,
+            date: "".clone(),
+            duration_s: 200.0,
+            score: 0.95,
+            discogs_release_id: .None,
+        }
+        let gate: RateGate = rate_gate_new(0u64)
+        let index: SiblingIndex = lazy_sibling_index([])
+        let resolution: LookupResolution = resolve_discogs_lookup(mut gate, "token", target, seed, .None, .None, .Some(aid), .None, "", "", "", true, true, mut index)?
+        assert resolution.lookup.release.id == 502u64
+        assert resolution.lookup.patch.artist == .Some("Pino D'angelo")
+        assert resolution.notes.contains("filename_hint: rescued after low-confidence/unsafe primary match; using local hint 'Pino D'angelo - Evelonpapa Evelonmama'")
+    }
+}
+
+test "cmd discogs and batch share filename-hint resolution parity" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/cli")?
+        std.sys.Fs.make_dir_all("/batch")?
+        let name: str = "Parity Artist - Parity Song (Club Mix).mp3"
+        let cli_file: str = "/cli/Parity Artist - Parity Song (Club Mix).mp3"
+        let batch_file: str = "/batch/Parity Artist - Parity Song (Club Mix).mp3"
+        std.sys.Fs.write(cli_file.clone(), untagged_mp3_fixture())?
+        std.sys.Fs.write(batch_file.clone(), untagged_mp3_fixture())?
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Parity+Artist&track=Parity+Song" }, 200, "{\"results\":[{\"id\":601,\"type\":\"release\",\"title\":\"Parity Artist - Parity Song\",\"year\":\"1994\"}]}")
+        http.ClientStubCtrl.on_get("/releases/601", 200, "{\"id\":601,\"title\":\"Parity Song\",\"artists\":[{\"name\":\"Parity Artist\"}],\"released\":\"1994-01-01\",\"tracklist\":[{\"position\":\"A\",\"title\":\"Parity Song (Club Mix)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/601\"}")
+
+        let cli_rc: u8 = cmd_discogs(cli_file, .Some("token"), 0u64, true, false, true, .None, false, .None, .None, 0.8, .None, false, [], true, "", "", "")
+        assert cli_rc == 0u8
+        let cli_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert cli_out.contains("\"release_id\":601")
+        assert cli_out.contains("filename_hint: inferred artist 'Parity Artist', title 'Parity Song (Club Mix)' from filename")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let manifest: str = "{\"dry_run\":true,\"filename_hints\":true,\"discogs\":{\"token\":\"token\",\"interval_ms\":0},\"operations\":[{\"file\":\"/batch/Parity Artist - Parity Song (Club Mix).mp3\",\"patch\":{},\"discogs\":true}]}"
+        std.sys.Fs.write("/batch/manifest.json", std.bytes.of_str(manifest))?
+        let batch_rc: u8 = cmd_batch("/batch/manifest.json")
+        assert batch_rc == 0u8
+        let batch_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert batch_out.contains("\"release_id\":601")
+        assert batch_out.contains("filename_hint: inferred artist 'Parity Artist', title 'Parity Song (Club Mix)' from filename")
+        assert batch_out.contains("\"confidence\":70")
+        assert cli_out.contains("\"confidence\":70")
+    }
+}

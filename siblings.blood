@@ -46,6 +46,74 @@ pub struct FilenameHint {
     pub base: str,
 }
 
+/// True for a normalized word that carries useful identity evidence. Very
+/// short words and grammatical/credit noise are intentionally not enough to
+/// make two otherwise unrelated artist or title strings "overlap".
+fn local_meaningful_token(tok: str) -> bool {
+    if tok.len < 2u64 { return false }
+    tok != "the" && tok != "and" && tok != "feat" && tok != "ft" && tok != "pres"
+        && tok != "vs" && tok != "of" && tok != "a" && tok != "an" && tok != "to"
+}
+
+/// Token-overlap primitive used when cross-checking audio recognizer output
+/// against filenames, tags, and sibling evidence. Inputs are normalized with
+/// punctuation treated as separators. Exact or contained text agrees, while
+/// otherwise a substantial share of the shorter token set must overlap.
+pub fn local_tokens_overlap(a: str, b: str) -> bool {
+    let an: str = norm_track(a)
+    let bn: str = norm_track(b)
+    if an.len == 0u64 || bn.len == 0u64 { return false }
+    if an == bn || an.contains(bn.clone()) || bn.contains(an.clone()) { return true }
+    let ac: u64 = count_meaningful_tokens(an.split(" "))
+    let bc: u64 = count_meaningful_tokens(bn.split(" "))
+    let small: u64 = if ac < bc { ac } else { bc }
+    if small == 0u64 { return false }
+    let shared: u64 = count_shared_meaningful_tokens(an, bn)
+    shared >= 2u64 && shared * 5u64 >= small * 3u64
+}
+
+/// Artist comparison for local-evidence cross-validation. Exact normalized
+/// names and safe credit token containment count as agreement; punctuation and
+/// case never do. A single shared first/last-name word is intentionally not
+/// enough for two different artist names to agree.
+pub fn local_artist_overlap(a: str, b: str) -> bool {
+    let an: str = norm_artist(a)
+    let bn: str = norm_artist(b)
+    if an.len == 0u64 || bn.len == 0u64 { return false }
+    an == bn || artist_level(a, b) >= 2u64
+}
+
+fn count_meaningful_tokens(tokens: Vec<str>) -> u64 {
+    let n: u64 = 0u64
+    for tok in tokens {
+        if local_meaningful_token(tok) { n += 1u64 }
+    }
+    n
+}
+
+fn count_shared_meaningful_tokens(a: str, b: str) -> u64 {
+    let bs: Vec<str> = b.split(" ")
+    let n: u64 = 0u64
+    for tok in a.split(" ") {
+        if local_meaningful_token(tok.clone()) && bs.contains(tok.clone()) { n += 1u64 }
+    }
+    n
+}
+
+/// Base-title comparison for local-evidence cross-validation. Musical mix,
+/// remix, and edit parentheticals are removed first. Exact/contained titles
+/// agree, as do titles sharing a substantial part of their meaningful tokens;
+/// one common word such as "you" is not enough to reconcile a sample or false
+/// positive with a different song title.
+pub fn local_title_overlap(a: str, b: str) -> bool {
+    let ab: str = discogs_base_title(a)
+    let bb: str = discogs_base_title(b)
+    let an: str = norm_track(ab)
+    let bn: str = norm_track(bb)
+    if an.len == 0u64 || bn.len == 0u64 { return false }
+    local_tokens_overlap(an, bn)
+}
+
 fn sibling_no_hint(move warnings: Vec<str>) -> SiblingHintOutcome {
     SiblingHintOutcome { hint: .None, warnings }
 }
@@ -158,15 +226,136 @@ fn sibling_strip_scene_group(s: str) -> str {
     std.text.trim(cur[0u64..hyphen].clone())
 }
 
+fn sibling_catalog_token(s: str) -> bool {
+    let t: str = std.text.trim(s)
+    if t.len < 5u64 { return false }
+    let alpha: bool = false
+    let digit: bool = false
+    for i in 0..t.len {
+        let b: u8 = t.byte(i)
+        if ascii_alpha_byte(b) {
+            alpha = true
+        } else if b >= 48u8 && b <= 57u8 {
+            digit = true
+        } else {
+            return false
+        }
+    }
+    alpha && digit
+}
+
+fn sibling_vinyl_token_len(s: str) -> u64 {
+    if s.len < 3u64 || !ascii_alpha_byte(s.byte(0u64)) { return 0u64 }
+    let i: u64 = 1u64
+    let digits: u64 = 0u64
+    while i < s.len && digits < 2u64 {
+        match digit_byte_value(s.byte(i)) {
+            .Some(_) => {
+                digits += 1u64
+                i += 1u64
+            },
+            .None => break,
+        }
+    }
+    if digits == 0u64 || i >= s.len || s.byte(i) != 45u8 { return 0u64 }
+    i
+}
+
+/// Removes conservative scene catalogue/vinyl prefixes such as
+/// `cbe1265-b1-` after the ordinary track-position cleaner has run. The
+/// catalogue token must be alphanumeric, contain both letters and digits, and
+/// be long enough that a normal artist word is not mistaken for it.
+fn sibling_strip_catalog_prefix(s: str) -> str {
+    let cur: str = std.text.trim(s)
+    let n: u64 = cur.len
+    if n < 8u64 { return cur }
+    let hyphen: u64 = 0u64
+    let found: bool = false
+    for i in 0..n {
+        if cur.byte(i) == 45u8 {
+            hyphen = i
+            found = true
+            break
+        }
+    }
+    if !found || hyphen == 0u64 || hyphen + 1u64 >= n { return cur }
+    let cat: str = cur[0u64..hyphen].clone()
+    if !sibling_catalog_token(cat) { return cur }
+    let rest0: str = std.text.trim(cur[hyphen + 1u64..n].clone())
+    let vlen: u64 = sibling_vinyl_token_len(rest0)
+    if vlen > 0u64 && vlen + 1u64 < rest0.len {
+        return std.text.trim(rest0[vlen + 1u64..rest0.len].clone())
+    }
+    cur
+}
+
 fn sibling_clean_filename(name: str) -> str {
     let spaced: str = sibling_underscores_to_spaces(name)
     let descriptors: str = sibling_space_before_descriptors(spaced)
-    discogs_clean_title(descriptors)
+    sibling_strip_catalog_prefix(discogs_clean_title(descriptors))
+}
+
+/// Converts a trailing tight `-...mix` segment in a scene title into a normal
+/// parenthesized descriptor. Non-musical hyphens are left untouched.
+fn sibling_tight_mix_title(s: str) -> str {
+    let cur: str = std.text.trim(s)
+    let n: u64 = cur.len
+    if n < 5u64 { return cur }
+    let at: u64 = 0u64
+    let found: bool = false
+    let depth: u64 = 0u64
+    for i in 1u64..n - 1u64 {
+        let b: u8 = cur.byte(i)
+        if b == 40u8 || b == 91u8 { depth += 1u64 }
+        if (b == 41u8 || b == 93u8) && depth > 0u64 { depth -= 1u64 }
+        if depth == 0u64 && b == 45u8 && !ascii_space_byte(cur.byte(i - 1u64)) && !ascii_space_byte(cur.byte(i + 1u64)) {
+            at = i
+            found = true
+        }
+    }
+    if !found { return cur }
+    let prefix: str = std.text.trim(cur[0u64..at].clone())
+    let suffix: str = std.text.trim(cur[at + 1u64..n].clone())
+    if prefix.len == 0u64 || suffix.len == 0u64 { return cur }
+    if !descriptor_is_musical(std.text.lower(suffix.clone())) { return cur }
+    let out: str = prefix.clone()
+    out.push(" (")
+    out.push(suffix)
+    out.push(")")
+    out
+}
+
+/// Splits scene-style tight hyphen separators when there was no spaced
+/// ` Artist - Title ` separator. This is deliberately conservative: the artist
+/// side must already contain whitespace (after underscore normalization), and
+/// the title side must be multi-word text. That avoids carving up hyphenated
+/// artist names while handling names such as `badman & n.d.x-higher than
+/// heaven-dj roar mix`.
+fn split_tight_filename_artist(cleaned: str) -> (str, str) {
+    let n: u64 = cleaned.len
+    if n < 7u64 { return ("", cleaned.clone()) }
+    let depth: u64 = 0u64
+    for i in 1u64..n - 1u64 {
+        let b: u8 = cleaned.byte(i)
+        if b == 40u8 || b == 91u8 { depth += 1u64 }
+        if (b == 41u8 || b == 93u8) && depth > 0u64 { depth -= 1u64 }
+        if depth > 0u64 || b != 45u8 { continue }
+        if ascii_space_byte(cleaned.byte(i - 1u64)) || ascii_space_byte(cleaned.byte(i + 1u64)) { continue }
+        let artist: str = std.text.trim(cleaned[0u64..i].clone())
+        let rest: str = std.text.trim(cleaned[i + 1u64..n].clone())
+        if artist.len < 3u64 || !artist.contains(" ") || !text_has_alpha(artist.clone()) { continue }
+        let title: str = sibling_tight_mix_title(rest)
+        if title.len < 5u64 || !title.contains(" ") || !text_has_alpha(title.clone()) { continue }
+        return (artist, title)
+    }
+    ("", cleaned.clone())
 }
 
 /// Splits a cleaned filename stem on the first explicit spaced ` Artist - Title `
 /// separator. Vinyl/track/BPM prefixes have already been stripped by
 /// [[discogs_clean_title]], so `A1 - Title` does not produce a bogus artist.
+/// When no spaced separator exists, conservative scene-style tight hyphen
+/// parsing is attempted as a fallback.
 fn split_filename_artist(cleaned: str) -> (str, str) {
     let n: u64 = cleaned.len
     if n > 3u64 {
@@ -180,7 +369,7 @@ fn split_filename_artist(cleaned: str) -> (str, str) {
             }
         }
     }
-    ("", cleaned.clone())
+    split_tight_filename_artist(cleaned)
 }
 
 /// Parses a sibling audio filename without touching the file contents.

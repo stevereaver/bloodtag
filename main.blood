@@ -818,6 +818,7 @@ fn discogs_match_out(l: DgLookup) -> DiscogsMatch {
 /// True when a lookup result is too weak to write without `--force`:
 /// no matched track despite a known title, or an overall "low" confidence.
 fn discogs_unsafe(l: DgLookup, title: str) -> bool {
+    if l.local_conflict { return true }
     if l.source == "recognizer" && l.recognizer_verified { return false }
     if l.source == "acoustid" && l.acoustid_verified { return false }
     (title.len > 0u64 && l.hit.is_none()) || l.confidence_level == "low"
@@ -825,6 +826,14 @@ fn discogs_unsafe(l: DgLookup, title: str) -> bool {
 
 fn unsafe_message(l: DgLookup, title: str) -> str {
     let msg: str = "unsafe Discogs match"
+    if l.local_conflict {
+        msg.push(": ")
+        if l.local_conflict_message.len > 0u64 {
+            msg.push(l.local_conflict_message.clone())
+        } else {
+            msg.push("audio recognition conflicts with the local filename/tag hint")
+        }
+    }
     if title.len > 0u64 && l.hit.is_none() {
         msg.push(": no matching track on the release")
     }
@@ -961,6 +970,389 @@ fn run_acoustid(
     aid_lookup(file, key, fpcalc, ms, hint_artist, hint_title, mut agate, mut mgate)?
 }
 
+struct LocalEvidence {
+    artists: Vec<str>,
+    titles: Vec<str>,
+    display_artist: str,
+    display_title: str,
+    structured: bool,
+}
+
+struct LookupResolution {
+    lookup: DgLookup,
+    notes: Vec<str>,
+    title_known: str,
+}
+
+fn local_valid_artist(value: str) -> bool {
+    let v: str = std.text.trim(value)
+    v.len > 0u64 && !placeholder_artist_value(v)
+}
+
+fn evidence_add_artist(mut ev: LocalEvidence, value: str) {
+    let v: str = std.text.trim(value)
+    if !local_valid_artist(v.clone()) { return }
+    if !ev.artists.contains(v.clone()) { ev.artists.push(v) }
+}
+
+fn evidence_add_title(mut ev: LocalEvidence, value: str) {
+    let v: str = std.text.trim(value)
+    if !real_title_hint_value(v.clone()) { return }
+    if !ev.titles.contains(v.clone()) { ev.titles.push(v) }
+}
+
+/// Collects structured local artist/title evidence for cross-validation. Tags
+/// and sibling hints count independently; filename evidence counts as a
+/// structured claim only when it supplies both a safe artist and a specific
+/// title, as filenames are weaker evidence than tags or sibling consensus.
+fn collect_local_evidence(seed: Canonical, sibling_artist: str, sibling_title: str, filename_hint: Option<FilenameHint>) -> LocalEvidence {
+    let ev: LocalEvidence = LocalEvidence { artists: [], titles: [], display_artist: "", display_title: "", structured: false }
+    let tag_artist: str = canonical_artist_hint(seed.clone())
+    let album_tag_artist: str = opt_str(seed.album_artist)
+    let track_tag_artist: str = opt_str(seed.artist)
+    let tag_title: str = opt_str(seed.title)
+    if local_valid_artist(album_tag_artist.clone()) || local_valid_artist(track_tag_artist.clone()) || real_title_hint_value(tag_title.clone()) {
+        ev.structured = true
+    }
+    evidence_add_artist(mut ev, album_tag_artist.clone())
+    evidence_add_artist(mut ev, track_tag_artist.clone())
+    evidence_add_title(mut ev, tag_title.clone())
+
+    if local_valid_artist(sibling_artist.clone()) && real_title_hint_value(sibling_title.clone()) {
+        ev.structured = true
+    }
+    evidence_add_artist(mut ev, sibling_artist.clone())
+    evidence_add_title(mut ev, sibling_title.clone())
+
+    let fh_artist: str = ""
+    let fh_title: str = ""
+    match filename_hint {
+        .Some(fh) => {
+            fh_artist = std.text.trim(fh.artist.clone())
+            fh_title = std.text.trim(fh.title.clone())
+            if local_valid_artist(fh_artist.clone()) && real_title_hint_value(fh_title.clone()) {
+                ev.structured = true
+                evidence_add_artist(mut ev, fh_artist.clone())
+                evidence_add_title(mut ev, fh_title.clone())
+            }
+        },
+        .None => (),
+    }
+
+    if local_valid_artist(sibling_artist.clone()) {
+        ev.display_artist = sibling_artist.clone()
+    } else if local_valid_artist(fh_artist.clone()) {
+        ev.display_artist = fh_artist.clone()
+    } else if local_valid_artist(tag_artist.clone()) {
+        ev.display_artist = tag_artist.clone()
+    } else if local_valid_artist(track_tag_artist.clone()) {
+        ev.display_artist = track_tag_artist.clone()
+    } else {
+        ev.display_artist = album_tag_artist.clone()
+    }
+    if real_title_hint_value(sibling_title.clone()) {
+        ev.display_title = sibling_title.clone()
+    } else if real_title_hint_value(fh_title.clone()) {
+        ev.display_title = fh_title.clone()
+    } else {
+        ev.display_title = tag_title.clone()
+    }
+    ev
+}
+
+/// True only when the external hit has zero meaningful overlap on both axes.
+/// Incomplete local evidence cannot produce a conflict: agreement cannot be
+/// disproved on an axis for which the file has no structured claim.
+fn external_hit_conflicts(artist: str, title: str, ev: LocalEvidence) -> bool {
+    if artist.len == 0u64 || title.len == 0u64 { return false }
+    if !ev.structured || ev.artists.len() == 0u64 || ev.titles.len() == 0u64 { return false }
+    let artist_overlap: bool = false
+    for i in 0..ev.artists.len() {
+        if local_artist_overlap(artist.clone(), ev.artists[i].clone()) {
+            artist_overlap = true
+            break
+        }
+    }
+    let title_overlap: bool = false
+    for i in 0..ev.titles.len() {
+        if local_title_overlap(title.clone(), ev.titles[i].clone()) {
+            title_overlap = true
+            break
+        }
+    }
+    !artist_overlap && !title_overlap
+}
+
+fn conflict_verify_warning(kind: str, hit_artist: str, hit_title: str, ev: LocalEvidence) -> str {
+    let msg: str = kind.clone()
+    msg.push(": hit '")
+    msg.push(hit_artist)
+    msg.push(" - ")
+    msg.push(hit_title)
+    msg.push("' conflicts with local hint '")
+    msg.push(ev.display_artist.clone())
+    msg.push(" - ")
+    msg.push(ev.display_title.clone())
+    msg.push("'; verifying local hint on Discogs")
+    msg
+}
+
+fn conflict_unsafe_detail(kind: str, hit_artist: str, hit_title: str, ev: LocalEvidence) -> str {
+    let msg: str = kind.clone()
+    msg.push(" hit '")
+    msg.push(hit_artist)
+    msg.push(" - ")
+    msg.push(hit_title)
+    msg.push("' conflicts with local hint '")
+    msg.push(ev.display_artist.clone())
+    msg.push(" - ")
+    msg.push(ev.display_title.clone())
+    msg.push("'")
+    msg
+}
+
+fn release_safe_lookup(l: DgLookup, title: str) -> bool {
+    l.hit.is_some() && !discogs_unsafe(l, title)
+}
+
+fn resolution_title_known(seed: Canonical, sibling_title: str, filename_title: str) -> str {
+    let title: str = opt_str(seed.title)
+    if real_title_hint_value(title.clone()) { return title }
+    if real_title_hint_value(sibling_title.clone()) { return sibling_title.clone() }
+    if real_title_hint_value(filename_title.clone()) { return filename_title.clone() }
+    title
+}
+
+fn fallback_hint_values(sibling_artist: str, sibling_title: str, filename_artist: str, filename_title: str) -> (str, str) {
+    let artist: str = if sibling_artist.len > 0u64 { sibling_artist.clone() } else { filename_artist.clone() }
+    let title: str = if sibling_title.len > 0u64 { sibling_title.clone() } else { filename_title.clone() }
+    (artist, title)
+}
+
+fn external_identity(aid: Option<AidInfo>, recognizer: Option<RecognizerInfo>) -> (str, str, bool) {
+    match recognizer {
+        .Some(r) => {
+            if r.artist.len > 0u64 || r.title.len > 0u64 { return (r.artist.clone(), r.title.clone(), true) }
+        },
+        .None => (),
+    }
+    match aid {
+        .Some(a) => {
+            if a.artist.len > 0u64 || a.title.len > 0u64 { return (a.artist.clone(), a.title.clone(), true) }
+        },
+        .None => (),
+    }
+    ("", "", false)
+}
+
+fn fallback_differs_external(artist: str, title: str, external_artist: str, external_title: str) -> bool {
+    let artist_differs: bool = artist.len > 0u64 && (external_artist.len == 0u64 || !local_artist_overlap(artist.clone(), external_artist.clone()))
+    let title_differs: bool = title.len > 0u64 && (external_title.len == 0u64 || !local_title_overlap(title.clone(), external_title.clone()))
+    artist_differs || title_differs
+}
+
+fn push_lookup_warnings(mut notes: Vec<str>, l: DgLookup) {
+    for i in 0..l.warnings.len() {
+        push_unique_warning(mut notes, l.warnings[i].clone())
+    }
+}
+
+/// Shared Discogs resolution pipeline used by both the single-file command and
+/// batch manifests. It gathers sibling/filename evidence independent of the
+/// audio recognizers, cross-validates recognizer/AcoustID hits against that
+/// evidence, verifies conflicting local hints on Discogs, and retries local
+/// hints when the primary external lookup is unsafe or unverified.
+fn resolve_discogs_lookup(
+    mut gate: RateGate,
+    token: str,
+    file: str,
+    seed: Canonical,
+    dur: Option<f64>,
+    release_id: Option<u64>,
+    aid: Option<AidInfo>,
+    recognizer: Option<RecognizerInfo>,
+    genre: str,
+    style: str,
+    year: str,
+    sibling_hints: bool,
+    filename_hints: bool,
+    mut sibling_index: SiblingIndex,
+) -> LookupResolution needs { std.sys.Fs, http.Client, std.sys.Clock } fails { AppError } {
+    let notes: Vec<str> = []
+    let sibling_artist: str = ""
+    let sibling_title: str = ""
+    if sibling_hints && sibling_hint_needed(seed.clone(), .None, .None) {
+        let sib: SiblingHintOutcome = infer_sibling_hint_with_index(file.clone(), seed.clone(), mut sibling_index)
+        for si in 0..sib.warnings.len() {
+            push_unique_warning(mut notes, sib.warnings[si].clone())
+        }
+        match sib.hint {
+            .Some(h) => {
+                sibling_artist = h.artist.clone()
+                sibling_title = h.title.clone()
+            },
+            .None => (),
+        }
+    }
+
+    let filename_hint: Option<FilenameHint> = .None
+    if filename_hints {
+        filename_hint = infer_filename_hint(file.clone())
+    }
+    let raw_filename_artist: str = ""
+    let raw_filename_title: str = ""
+    match filename_hint.clone() {
+        .Some(fh) => {
+            raw_filename_artist = fh.artist.clone()
+            raw_filename_title = fh.title.clone()
+        },
+        .None => (),
+    }
+
+    let filename_artist: str = ""
+    let filename_title: str = ""
+    match filename_hint.clone() {
+        .Some(fh) => {
+            let (fa, ft): (str, str) = filename_hint_values(seed.clone(), aid.clone(), recognizer.clone(), sibling_artist.clone(), sibling_title.clone(), fh)
+            filename_artist = fa.clone()
+            filename_title = ft.clone()
+            if fa.len > 0u64 || ft.len > 0u64 {
+                push_unique_warning(mut notes, filename_hint_warning(fa, ft))
+            }
+        },
+        .None => (),
+    }
+
+    let evidence: LocalEvidence = collect_local_evidence(seed.clone(), sibling_artist.clone(), sibling_title.clone(), filename_hint.clone())
+    let aid_conflict: bool = match aid.clone() {
+        .Some(a) => external_hit_conflicts(a.artist.clone(), a.title.clone(), evidence.clone()),
+        .None => false,
+    }
+    let rec_conflict: bool = match recognizer.clone() {
+        .Some(r) => external_hit_conflicts(r.artist.clone(), r.title.clone(), evidence.clone()),
+        .None => false,
+    }
+    let any_conflict: bool = aid_conflict || rec_conflict
+    let conflict_kind: str = if rec_conflict { "recognizer" } else { "acoustid" }
+    let conflict_hit_artist: str = ""
+    let conflict_hit_title: str = ""
+    if rec_conflict {
+        match recognizer.clone() {
+            .Some(r) => {
+                conflict_hit_artist = r.artist.clone()
+                conflict_hit_title = r.title.clone()
+            },
+            .None => (),
+        }
+    } else if aid_conflict {
+        match aid.clone() {
+            .Some(a) => {
+                conflict_hit_artist = a.artist.clone()
+                conflict_hit_title = a.title.clone()
+            },
+            .None => (),
+        }
+    }
+
+    let title_known: str = resolution_title_known(seed.clone(), sibling_title.clone(), raw_filename_title.clone())
+    let lookup_tried_local: bool = false
+    if any_conflict && release_id.is_none() {
+        push_unique_warning(mut notes, conflict_verify_warning(conflict_kind.clone(), conflict_hit_artist.clone(), conflict_hit_title.clone(), evidence.clone()))
+        let local_aid: Option<AidInfo> = if aid_conflict { .None } else { aid.clone() }
+        let local_recognizer: Option<RecognizerInfo> = if rec_conflict { .None } else { recognizer.clone() }
+        let local_opts: DgLookupOpts = DgLookupOpts {
+            duration_s: dur,
+            release_id,
+            aid: local_aid,
+            recognizer: local_recognizer,
+            genre: genre.clone(),
+            style: style.clone(),
+            year: year.clone(),
+            sibling_artist: sibling_artist.clone(),
+            sibling_title: sibling_title.clone(),
+            filename_artist: raw_filename_artist.clone(),
+            filename_title: raw_filename_title.clone(),
+        }
+        lookup_tried_local = true
+        let local_result = try dg_lookup(mut gate, token.clone(), seed.clone(), local_opts)
+        match move local_result {
+            .Ok(local_lookup) => {
+                push_lookup_warnings(mut notes, local_lookup.clone())
+                if release_safe_lookup(local_lookup.clone(), title_known.clone()) {
+                    return LookupResolution { lookup: local_lookup, notes, title_known }
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+
+    let primary_opts: DgLookupOpts = DgLookupOpts {
+        duration_s: dur,
+        release_id,
+        aid: aid.clone(),
+        recognizer: recognizer.clone(),
+        genre: genre.clone(),
+        style: style.clone(),
+        year: year.clone(),
+        sibling_artist: sibling_artist.clone(),
+        sibling_title: sibling_title.clone(),
+        filename_artist: filename_artist.clone(),
+        filename_title: filename_title.clone(),
+    }
+    let lookup: DgLookup = dg_lookup(mut gate, token.clone(), seed.clone(), primary_opts)?
+    if any_conflict {
+        lookup.local_conflict = true
+        lookup.local_conflict_message = conflict_unsafe_detail(conflict_kind.clone(), conflict_hit_artist.clone(), conflict_hit_title.clone(), evidence.clone())
+    }
+
+    let direct_unverified: bool = lookup.source == "recognizer"
+    let primary_weak: bool = discogs_unsafe(lookup.clone(), title_known.clone()) || direct_unverified
+    let (fallback_artist, fallback_title): (str, str) = fallback_hint_values(sibling_artist.clone(), sibling_title.clone(), raw_filename_artist.clone(), raw_filename_title.clone())
+    let (external_artist, external_title, has_external): (str, str, bool) = external_identity(aid.clone(), recognizer.clone())
+    if primary_weak && !lookup_tried_local && release_id.is_none() && has_external
+        && (fallback_artist.len > 0u64 || fallback_title.len > 0u64)
+        && fallback_differs_external(fallback_artist.clone(), fallback_title.clone(), external_artist.clone(), external_title.clone()) {
+        let fallback_opts: DgLookupOpts = DgLookupOpts {
+            duration_s: dur,
+            release_id,
+            aid: .None,
+            recognizer: .None,
+            genre: genre.clone(),
+            style: style.clone(),
+            year: year.clone(),
+            sibling_artist: sibling_artist.clone(),
+            sibling_title: sibling_title.clone(),
+            filename_artist: raw_filename_artist.clone(),
+            filename_title: raw_filename_title.clone(),
+        }
+        let fallback_result = try dg_lookup(mut gate, token.clone(), seed.clone(), fallback_opts)
+        match move fallback_result {
+            .Ok(fallback_lookup) => {
+                let fallback_safe: bool = release_safe_lookup(fallback_lookup.clone(), title_known.clone())
+                let primary_is_discogs: bool = lookup.source != "recognizer" && lookup.source != "acoustid"
+                let fallback_is_discogs: bool = fallback_lookup.source != "recognizer" && fallback_lookup.source != "acoustid"
+                let fallback_better: bool = primary_is_discogs && fallback_is_discogs && fallback_lookup.hit.is_some()
+                    && (lookup.hit.is_none() || fallback_lookup.confidence > lookup.confidence)
+                if fallback_safe || fallback_better {
+                    push_lookup_warnings(mut notes, fallback_lookup.clone())
+                    let rescue: str = if sibling_artist.len > 0u64 { "sibling_hint" } else { "filename_hint" }
+                    rescue.push(": rescued after low-confidence/unsafe primary match; using local hint '")
+                    rescue.push(fallback_artist.clone())
+                    rescue.push(" - ")
+                    rescue.push(fallback_title.clone())
+                    rescue.push("'")
+                    push_unique_warning(mut notes, rescue)
+                    lookup = fallback_lookup
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+
+    push_lookup_warnings(mut notes, lookup.clone())
+    LookupResolution { lookup, notes, title_known }
+}
+
 priv fn cmd_discogs(
     file: str,
     token_flag: Option<str>,
@@ -1019,57 +1411,19 @@ priv fn cmd_discogs(
         },
         .None => (),
     }
-    let sibling_artist: str = ""
-    let sibling_title: str = ""
-    if sibling_hints && sibling_hint_needed(canon.clone(), aid.clone(), recognizer.clone()) {
-        let sib: SiblingHintOutcome = if sibling_dirs.len() > 0u64 {
-            infer_sibling_hint_with_dirs(file.clone(), canon.clone(), sibling_dirs.clone())
-        } else {
-            infer_sibling_hint(file.clone(), canon.clone())
-        }
-        for si in 0..sib.warnings.len() {
-            push_unique_warning(mut extra_warnings, sib.warnings[si].clone())
-        }
-        match sib.hint {
-            .Some(h) => {
-                sibling_artist = h.artist.clone()
-                sibling_title = h.title.clone()
-            },
-            .None => (),
-        }
-    }
-    let filename_artist: str = ""
-    let filename_title: str = ""
-    if filename_hints {
-        match infer_filename_hint(file.clone()) {
-            .Some(fh) => {
-                let (fa, ft): (str, str) = filename_hint_values(canon.clone(), aid.clone(), recognizer.clone(), sibling_artist.clone(), sibling_title.clone(), fh)
-                filename_artist = fa.clone()
-                filename_title = ft.clone()
-                if fa.len > 0u64 || ft.len > 0u64 {
-                    push_unique_warning(mut extra_warnings, filename_hint_warning(fa, ft))
-                }
-            },
-            .None => (),
-        }
-    }
     let gate: RateGate = rate_gate_new(interval_ms)
-    let title_known0: str = opt_str(canon.title)
-    if (title_known0.len == 0u64 || generic_track_title(title_known0)) && sibling_title.len > 0u64 {
-        title_known0 = sibling_title.clone()
-    }
-    if (title_known0.len == 0u64 || generic_track_title(title_known0)) && filename_title.len > 0u64 {
-        title_known0 = filename_title.clone()
-    }
-    let opts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id, aid, recognizer, genre: dg_genre.clone(), style: dg_style.clone(), year: dg_year.clone(), sibling_artist, sibling_title, filename_artist, filename_title }
-    let lookup: DgLookup = try { dg_lookup(mut gate, token, canon.clone(), opts)? } catch {
+    let cli_sibling_index: SiblingIndex = lazy_sibling_index(sibling_dirs.clone())
+    let resolution: LookupResolution = try {
+        resolve_discogs_lookup(mut gate, token.clone(), file.clone(), canon.clone(), dur, release_id, aid, recognizer, dg_genre.clone(), dg_style.clone(), dg_year.clone(), sibling_hints, filename_hints, mut cli_sibling_index)?
+    } catch {
         e => return emit_error("discogs", .Some(file.clone()), e.code.clone(), e.message.clone()),
     }
-    let notes: Vec<str> = lookup.warnings.clone()
+    let lookup: DgLookup = resolution.lookup.clone()
+    let notes: Vec<str> = resolution.notes.clone()
     for i in 0..extra_warnings.len() {
         push_unique_warning(mut notes, extra_warnings[i].clone())
     }
-    let title_known: str = title_known0.clone()
+    let title_known: str = resolution.title_known.clone()
     let is_unsafe: bool = !dry_run && !force && discogs_unsafe(lookup, title_known)
     if is_unsafe {
         return emit_error("discogs", .Some(file.clone()), "unsafe", unsafe_message(lookup, title_known))
@@ -1212,43 +1566,13 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
                     },
                 }
             }
-            let sibling_artist: str = ""
-            let sibling_title: str = ""
             let item_sibling_hints: bool = match m.operations[i].sibling_hints {
                 .Some(v) => v,
                 .None => m.sibling_hints == .Some(true),
             }
-            if item_sibling_hints && sibling_hint_needed(seed.clone(), aid.clone(), recognizer.clone()) {
-                let sib: SiblingHintOutcome = infer_sibling_hint_with_index(item_file.clone(), seed.clone(), mut batch_sibling_index)
-                for si in 0..sib.warnings.len() {
-                    push_unique_warning(mut item_notes, sib.warnings[si].clone())
-                }
-                match sib.hint {
-                    .Some(h) => {
-                        sibling_artist = h.artist.clone()
-                        sibling_title = h.title.clone()
-                    },
-                    .None => (),
-                }
-            }
-            let filename_artist: str = ""
-            let filename_title: str = ""
             let item_filename_hints: bool = match m.operations[i].filename_hints {
                 .Some(v) => v,
                 .None => m.filename_hints == .Some(true),
-            }
-            if item_filename_hints {
-                match infer_filename_hint(item_file.clone()) {
-                    .Some(fh) => {
-                        let (fa, ft): (str, str) = filename_hint_values(seed.clone(), aid.clone(), recognizer.clone(), sibling_artist.clone(), sibling_title.clone(), fh)
-                        filename_artist = fa.clone()
-                        filename_title = ft.clone()
-                        if fa.len > 0u64 || ft.len > 0u64 {
-                            push_unique_warning(mut item_notes, filename_hint_warning(fa, ft))
-                        }
-                    },
-                    .None => (),
-                }
             }
             let item_genre: str = match m.operations[i].discogs_genre.clone() {
                 .Some(v) => v,
@@ -1262,18 +1586,16 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
                 .Some(v) => v,
                 .None => dg_year.clone(),
             }
-            let title_known0: str = opt_str(seed.title)
-            if (title_known0.len == 0u64 || generic_track_title(title_known0)) && sibling_title.len > 0u64 {
-                title_known0 = sibling_title.clone()
-            }
-            if (title_known0.len == 0u64 || generic_track_title(title_known0)) && filename_title.len > 0u64 {
-                title_known0 = filename_title.clone()
-            }
-            let lopts: DgLookupOpts = DgLookupOpts { duration_s: dur, release_id: m.operations[i].discogs_release_id, aid, recognizer, genre: item_genre, style: item_style, year: item_year, sibling_artist, sibling_title, filename_artist, filename_title }
-            let lookup: DgLookup = try { dg_lookup(mut gate, token, seed.clone(), lopts)? } catch {
+            let resolution: LookupResolution = try {
+                resolve_discogs_lookup(mut gate, token.clone(), item_file.clone(), seed.clone(), dur, m.operations[i].discogs_release_id, aid, recognizer, item_genre, item_style, item_year, item_sibling_hints, item_filename_hints, mut batch_sibling_index)?
+            } catch {
                 e => return emit_error("batch", .Some(item_file.clone()), e.code.clone(), e.message.clone()),
             }
-            let title_known: str = title_known0.clone()
+            let lookup: DgLookup = resolution.lookup.clone()
+            let title_known: str = resolution.title_known.clone()
+            for j in 0..resolution.notes.len() {
+                push_unique_warning(mut item_notes, resolution.notes[j].clone())
+            }
             if !dry && !force && discogs_unsafe(lookup, title_known) {
                 return emit_error("batch", .Some(item_file.clone()), "unsafe", unsafe_message(lookup, title_known))
             }
