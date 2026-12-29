@@ -1,7 +1,7 @@
 ---
 okf_version: "0.3"
 title: bloodtag
-description: Knowledge bundle for the bloodtag CLI, an agent-facing MP3/FLAC metadata tool written in Blood. Use it for tag inspection, directory scanning/inventory, patching, batch edits, Discogs backfill, JSON contracts, and build/test questions.
+description: Knowledge bundle for the bloodtag CLI, an agent-facing MP3/FLAC/M4A metadata tool written in Blood. Use it for tag inspection, directory scanning/inventory, patching, batch edits, Discogs backfill, JSON contracts, and build/test questions.
 ---
 
 # Tool
@@ -32,4 +32,4 @@ description: Knowledge bundle for the bloodtag CLI, an agent-facing MP3/FLAC met
 # Internals
 
 * [Module layout](internals/modules.md) - What each `.blood` source file is responsible for.
-* [Audio formats and safety](internals/formats.md) - ID3v2/ID3v1 and FLAC handling, preservation guarantees, rejections, and limitations.
+* [Audio formats and safety](internals/formats.md) - ID3v2/ID3v1, FLAC, and M4A/MP4 iTunes-ilst handling, preservation guarantees, rejections, and limitations.

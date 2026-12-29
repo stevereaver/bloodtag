@@ -74,10 +74,13 @@ individual files fail; inspect `failed` and the aggregated `errors` buckets:
 
 - `fields` — canonical metadata; absent values are `null`.
 - `pictures` — metadata only; image bytes are never emitted in responses.
-- `version` -- for MP3 input, `"2.2"`, `"2.3"`, or `"2.4"`. Writes normalize
-  MP3 tags to ID3v2.4 UTF-8; on an ID3v2.2 upgrade, `unsupported` identifies
-  unrecognized three-character frames and `warnings` reports any such frames
-  dropped instead of being emitted corruptly.
+- `format` is `"mp3"`, `"flac"`, or `"m4a"`. `version` is `"2.2"`, `"2.3"`,
+  or `"2.4"` for tagged MP3 input and `null` for FLAC/M4A; `id3v1` is likewise
+  `null` outside MP3. Writes normalize MP3 tags to ID3v2.4 UTF-8; on an
+  ID3v2.2 upgrade, `unsupported` identifies unrecognized three-character
+  frames and `warnings` reports any such frames dropped instead of being
+  emitted corruptly. For M4A, `raw` summarizes ilst atoms and `unsupported`
+  lists non-canonical atom IDs that were preserved.
 - `discogs` — present on `discogs` commands and batch items with
   `"discogs": true`; includes `release_id`, `title`, `artists`, `released`,
   `uri`, matched `track`/`track_position`, `filled`, `confidence`,

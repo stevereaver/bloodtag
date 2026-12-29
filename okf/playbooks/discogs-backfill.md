@@ -41,7 +41,7 @@ generate a personal access token) rather than guessing.
 - Track matching ignores punctuation (`"Damn It"` matches `"Damn' It"`),
   preserves mix/version descriptors (`(Fly Version)`, `(Club Mix)`), strips
   ` (N)` disambiguation suffixes from artist names, and uses the file's audio
-  duration (MP3 frame/Xing or CBR fallback, FLAC STREAMINFO) against Discogs
+  duration (MP3 frame/Xing or CBR fallback, FLAC STREAMINFO, M4A `mvhd`) against Discogs
   track durations as a scoring signal.
 - Before search/matching, DJ and ripper title noise is normalized internally:
   BPM + Camelot prefixes (`150 - 3A -`, `130 5A`), numeric/vinyl positions
@@ -57,7 +57,7 @@ generate a personal access token) rather than guessing.
   `/database/search` fallback request, narrowing genre-specific crates and
   ambiguous titles. Empty/omitted filters preserve the old unfiltered search.
 - `--sibling-hints` / batch `sibling_hints` is an opt-in seed for artistless
-  files. It is filename-first for large folders: only `.mp3` / `.flac` names
+  files. It is filename-first for large folders: only `.mp3` / `.flac` / `.m4a` names
   sharing the normalized base title are opened for tags. Generic or very short
   titles are skipped, all tagged matching siblings must agree on a normalized
   artist, and an explicit artist prefix in the target filename rejects
@@ -134,7 +134,7 @@ generate a personal access token) rather than guessing.
   `"Other"`/`"Unknown"`/`"None"` (case-insensitive), genre/album values with
   URL/domain spam (`www.`, `http://`, `https://`, or common TLDs such as
   `.com`/`.net`/`.org`), zero date/year `"0"`/`"0000"`, generic CD-rip titles
-  such as `Track 08`, and any title still ending in `.mp3` or `.flac`.
+  such as `Track 08`, and any title still ending in `.mp3`, `.flac`, or `.m4a`.
 - **Rate limit.** Calls are spaced ≥ `interval_ms` (default 1100 ms; Discogs
   allows 60 req/min). A successful file usually costs one search plus up to
   five release fetches; fallback passes can add rate-gated searches/fetches.

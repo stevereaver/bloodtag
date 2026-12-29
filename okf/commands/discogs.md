@@ -46,7 +46,7 @@ outranks an `"Earth, Wind & Fire"` release, while credit variants such as
 unrelated artists are dropped when a known artist is queried in a structured
 pass. The top candidates (up to 5 per pass) are fetched and re-scored on artist
 match, tracklist match (exact title + mix descriptor > base title > no match),
-and audio-duration proximity (file duration is read from the MP3/FLAC audio
+and audio-duration proximity (file duration is read from the MP3/FLAC/M4A audio
 itself; Discogs `MM:SS` track durations are parsed). Earliest year is a
 tiebreak among verified matches; when score and year tie, the smaller
 `duration_diff_s` wins — a release that actually contains the track always
@@ -68,7 +68,7 @@ genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), genre/album values
 containing URL/domain spam (`www.`, `http://`, `https://`, or common TLDs such
 as `.com`/`.net`/`.org`), zero date/year `"0"`/`"0000"`, and generic CD-rip
 titles such as `Track 08` or `audiotrack 17`, plus any title still ending in
-`.mp3` or `.flac`.
+`.mp3`, `.flac`, or `.m4a`.
 
 A generic `Track NN` title without an artist or a real AcoustID title is not
 accepted as confident text evidence: the reported confidence is capped low and
@@ -82,7 +82,7 @@ Before building search queries or scoring tracklist titles, bloodtag internally
 cleans common DJ filename debris without overwriting a non-placeholder stored
 `title` tag. It strips leading BPM + Camelot prefixes (`150 - 3A - ...`,
 `130 5A ...`), leading track/vinyl positions (`031_`, `208 - `, `08-`,
-`A1 - `, `B02-`), trailing `.mp3`/`.flac` extensions, duplicate copy markers
+`A1 - `, `B02-`), trailing `.mp3`/`.flac`/`.m4a` extensions, duplicate copy markers
 such as `(1)`, `(unknown mix)`/`(unknown)`, domain tags such as
 `(0daymusic.org)`, bare trailing URL/domain spam after whitespace, `.`, or `_`
 (for example ` www.0dayrelease.com` or `.0dayrelease.com`), and bracketed
@@ -95,7 +95,7 @@ descriptors such as `(Extended Mix)`, `(Vocal Version)`, `(Club Mix)`, and
 `--sibling-hints` is off by default. When the file still has no artist after
 existing tags (and any AcoustID/recognizer evidence), bloodtag derives a
 normalized base title from the non-placeholder title tag or filename, scans the
-parent directory's `.mp3`/`.flac` filenames first, and opens tags only on files
+parent directory's `.mp3`/`.flac`/`.m4a` filenames first, and opens tags only on files
 whose filenames derive the same base title. It refuses titles shorter than five
 characters and generic placeholders such as `Track 01`, `intro`, `outro`, and
 `untitled`; all tagged matching siblings must agree after artist normalization.
@@ -110,7 +110,7 @@ Repeatable `--sibling-dir DIR` implies `--sibling-hints` and adds external roots
 that are searched recursively after the immediate parent directory. If Tier 1
 finds a unanimous or conflicting matching tagged sibling, external roots are not
 consulted. Tier 2 uses filename-first filtering over the recursive index and
-opens only same-base-title `.mp3`/`.flac` candidates through the fast metadata
+opens only same-base-title `.mp3`/`.flac`/`.m4a` candidates through the fast metadata
 reader. The same consensus, cover-song, title-length, and tagged-title artist
 extraction guards apply across directories; external successes name the full
 sibling path in the warning. Batch manifests use top-level `sibling_dirs` and

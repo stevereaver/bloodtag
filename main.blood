@@ -149,6 +149,51 @@ fn read_mp3_metadata(fd: std.os.Fd, size: u64, probe: Vec<u8>) -> Vec<u8> needs 
     }
 }
 
+/// Reads ftyp and moov while walking top-level ISO BMFF headers. mdat and
+/// unrelated box payloads are skipped by offset, so read-only inspection stays
+/// proportional to metadata size rather than audio duration.
+fn read_m4a_metadata(fd: std.os.Fd, size: u64, probe: Vec<u8>) -> Vec<u8> needs { std.sys.Fs } fails { AppError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if probe.len() >= 12u64 && probe.len() <= MAX_METADATA_INPUT {
+        let small_size: u64 = be32(probe.view_of(), 0u64)
+        if small_size >= 8u64 && small_size <= probe.len() && be32(probe.view_of(), 4u64) == M4A_ATOM_FTYP {
+            out.push_bytes(probe[0u64..small_size].to_vec())
+        }
+    }
+    let pos: u64 = 0u64
+    let moov_seen: bool = false
+    while pos + 8u64 <= size && !moov_seen {
+        let head: Vec<u8> = fs_read_exact_range(fd, pos, 8u64)?
+        let small_size: u64 = be32(head.view_of(), 0u64)
+        let typ: u64 = be32(head.view_of(), 4u64)
+        let header_size: u64 = if small_size == 1u64 { 16u64 } else { 8u64 }
+        let box_size: u64 = if small_size == 1u64 {
+            let xhead: Vec<u8> = fs_read_exact_range(fd, pos + 8u64, 8u64)?
+            be64(xhead.view_of(), 0u64)
+        } else if small_size == 0u64 {
+            size - pos
+        } else {
+            small_size
+        }
+        if box_size < header_size || box_size > size - pos {
+            fail AppError { code: "malformed", message: "invalid top-level M4A box size" }
+        }
+        if typ == M4A_ATOM_FTYP || typ == M4A_ATOM_MOOV {
+            if box_size > MAX_METADATA_INPUT || out.len() + box_size > MAX_METADATA_INPUT {
+                fail AppError { code: "too_large", message: "metadata exceeds size limit" }
+            }
+            let already_have_ftyp: bool = typ == M4A_ATOM_FTYP && out.len() >= box_size
+            if !already_have_ftyp {
+                let bytes: Vec<u8> = fs_read_exact_range(fd, pos, box_size)?
+                out.push_bytes(bytes)
+            }
+            if typ == M4A_ATOM_MOOV { moov_seen = true }
+        }
+        pos += box_size
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
 /// Reads only the metadata-bearing regions needed by get/validate: the FLAC
 /// metadata chain, or the MP3 leading probe/ID3v2 tag plus the ID3v1 tail.
 fn fs_read_tag_metadata(path: str) -> Vec<u8> needs { std.sys.Fs } fails { AppError } {
@@ -158,7 +203,14 @@ fn fs_read_tag_metadata(path: str) -> Vec<u8> needs { std.sys.Fs } fails { AppEr
     let probe_len: u64 = if size < 16u64 { size } else { 16u64 }
     let probe: Vec<u8> = fs_read_exact_range(fd, 0u64, probe_len)?
     let is_flac: bool = probe.len() >= 4u64 && probe[0u64] == 102u8 && probe[1u64] == 76u8 && probe[2u64] == 97u8 && probe[3u64] == 67u8
-    if !is_flac && mp3_stream_start(probe.view_of()).is_none() && probe.len() < size && probe.len() < 66560u64 {
+    if probe.len() >= 12u64 && be32(probe.view_of(), 4u64) == M4A_ATOM_FTYP && !m4a_probe(probe.view_of()) && probe.len() < size {
+        let brand_probe_len: u64 = if size < 128u64 { size } else { 128u64 }
+        if brand_probe_len > probe.len() {
+            let more: Vec<u8> = fs_read_exact_range(fd, probe.len(), brand_probe_len - probe.len())?
+            probe.push_bytes(more)
+        }
+    }
+    if !is_flac && !m4a_probe(probe.view_of()) && mp3_stream_start(probe.view_of()).is_none() && probe.len() < size && probe.len() < 66560u64 {
         let scan_len: u64 = if size < 66560u64 { size } else { 66560u64 }
         if scan_len > probe.len() {
             let more: Vec<u8> = fs_read_exact_range(fd, probe.len(), scan_len - probe.len())?
@@ -168,6 +220,8 @@ fn fs_read_tag_metadata(path: str) -> Vec<u8> needs { std.sys.Fs } fails { AppEr
     let format: str = detect_format(path, probe.view_of())?
     if format == "flac" {
         read_flac_metadata(fd, size, probe)?
+    } else if format == "m4a" {
+        read_m4a_metadata(fd, size, probe)?
     } else {
         read_mp3_metadata(fd, size, probe)?
     }
@@ -178,8 +232,11 @@ fn path_exists(path: str) -> bool needs { std.sys.Fs } {
 }
 
 fn detect_format(path: str, data: [u8]) -> str fails { AppError } {
-    if data.len() >= 4u64 && data[0u64] == 102u8 && data[1u64] == 76u8 && data[2u64] == 65u64 && data[3u64] == 67u64 {
+    if data.len() >= 4u64 && data[0u64] == 102u8 && data[1u64] == 76u8 && data[2u64] == 97u8 && data[3u64] == 67u8 {
         return "flac"
+    }
+    if m4a_probe(data) {
+        return "m4a"
     }
     if mp3_stream_start(data).is_some() {
         return "mp3"
@@ -187,10 +244,13 @@ fn detect_format(path: str, data: [u8]) -> str fails { AppError } {
     if path.ends_with(".mp3") && data.len() == 128u64 && data[0u64] == 84u8 && data[1u64] == 65u8 && data[2u64] == 71u8 {
         return "mp3"
     }
+    if std.text.lower(path).ends_with(".m4a") {
+        return "m4a"
+    }
     if path.ends_with(".flac") {
         return "flac"
     }
-    fail AppError { code: "unsupported", message: "unrecognized file format (expected MP3 or FLAC)" }
+    fail AppError { code: "unsupported", message: "unrecognized file format (expected MP3/FLAC/M4A)" }
 }
 
 fn p_mp3(move data: Vec<u8>) -> Mp3Doc fails { AppError } {
@@ -229,6 +289,17 @@ fn ap_flac(move doc: FlacDoc, c: Canonical) -> FlacDoc fails { AppError } {
 
 fn s_flac(move doc: FlacDoc) -> Vec<u8> {
     serialize_flac(move doc)
+}
+
+fn p_m4a(move data: Vec<u8>) -> M4aDoc fails { AppError } {
+    parse_m4a(move data)?
+}
+
+fn c_m4a(doc: M4aDoc) -> Canonical fails { AppError } {
+    try { canonical_from_m4a(doc)? } catch {
+        std.Malformed { .. } => fail AppError { code: "malformed", message: "malformed M4A ilst text" },
+        _ => ?,
+    }
 }
 
 fn fields_out(c: Canonical) -> FieldsOut {
@@ -314,7 +385,25 @@ fn version_str(major: u64) -> str {
 /// Parses bytes already read from disk into a response for get/validate.
 fn inspect_bytes(file: str, move data: Vec<u8>, command: str) -> TagOk fails { AppError } {
     let format: str = detect_format(file, data.view_of())?
-    if format == "flac" {
+    if format == "m4a" {
+        let doc: M4aDoc = p_m4a(move data)?
+        let c: Canonical = c_m4a(doc)?
+        TagOk {
+            ok: true,
+            command: command.clone(),
+            file: file.clone(),
+            format,
+            version: .None,
+            id3v1: .None,
+            fields: fields_out(c),
+            pictures: pictures_out(c),
+            raw: m4a_raw_items(doc),
+            unsupported: doc.unsupported.clone(),
+            warnings: doc.warnings.clone(),
+            backup: .None,
+            dry_run: false,
+        }
+    } else if format == "flac" {
         let doc: FlacDoc = p_flac(move data)?
         let c: Canonical = canonical_from_flac(doc)
         TagOk {
@@ -390,6 +479,25 @@ struct Prep {
     id3v1: Option<bool>,
 }
 
+/// M4A covr atoms carry only image bytes and MIME type, and zero track/disc
+/// entries mean absence in trkn/disk. Normalize both representations before
+/// verification so the canonical value is the one ISO BMFF can roundtrip.
+fn normalize_m4a_canonical(move c: Canonical) -> Canonical {
+    let pics: Vec<Picture> = []
+    for i in 0..c.pictures.len() {
+        let p: Picture = c.pictures[i].clone()
+        p.kind = 3u64
+        p.description = ""
+        pics.push(p)
+    }
+    c.pictures = pics
+    if c.track_number == .Some(0u64) { c.track_number = .None }
+    if c.track_total == .Some(0u64) { c.track_total = .None }
+    if c.disc_number == .Some(0u64) { c.disc_number = .None }
+    if c.disc_total == .Some(0u64) { c.disc_total = .None }
+    c
+}
+
 /// Reads, parses, patches, serializes, and verifies candidate bytes without writing.
 fn prepare_set(path: str, move p: Patch) -> Prep needs { std.sys.Fs } fails { AppError } {
     let data: Vec<u8> = fs_read(path)?
@@ -405,7 +513,31 @@ fn prepare_set(path: str, move p: Patch) -> Prep needs { std.sys.Fs } fails { Ap
         },
         .None => .None,
     }
-    if format == "flac" {
+    if format == "m4a" {
+        let doc: M4aDoc = p_m4a(move data)?
+        let c0: Canonical = c_m4a(doc)?
+        let patched0: Canonical = apply_patch(move c0, move p, pics)?
+        let patched: Canonical = normalize_m4a_canonical(patched0)
+        let next: Canonical = derive_fields(patched)
+        let bytes: Vec<u8> = serialize_m4a(doc, next.clone())?
+        let vok: bool = verify_bytes(format.clone(), bytes.clone(), next.clone())?
+        if !vok {
+            fail AppError { code: "verify_failed", message: "candidate metadata failed verification" }
+        }
+        let post: TagOk = inspect_bytes(path, bytes.clone(), "set")?
+        Prep {
+            bytes,
+            format,
+            canonical: next,
+            fields: post.fields,
+            pictures: post.pictures,
+            raw: post.raw,
+            unsupported: post.unsupported,
+            warnings: post.warnings,
+            version: post.version,
+            id3v1: post.id3v1,
+        }
+    } else if format == "flac" {
         let doc: FlacDoc = p_flac(move data)?
         let c0: Canonical = canonical_from_flac(doc)
         let patched: Canonical = apply_patch(move c0, move p, pics)?
@@ -468,7 +600,11 @@ fn prepare_set(path: str, move p: Patch) -> Prep needs { std.sys.Fs } fails { Ap
 
 /// Reparses candidate bytes and compares canonical fields.
 fn verify_bytes(format: str, move bytes: Vec<u8>, want: Canonical) -> bool fails { AppError } {
-    if format == "flac" {
+    if format == "m4a" {
+        let doc: M4aDoc = p_m4a(move bytes)?
+        let got: Canonical = c_m4a(doc)?
+        canonical_eq(got, want)
+    } else if format == "flac" {
         let doc: FlacDoc = p_flac(move bytes)?
         let got: Canonical = canonical_from_flac(doc)
         canonical_eq(got, want)
@@ -593,7 +729,11 @@ fn decode_manifest(path: str) -> BatchManifest needs { std.sys.Fs } fails { AppE
 fn read_canonical_full(path: str) -> (Canonical, Option<f64>) needs { std.sys.Fs } fails { AppError } {
     let data: Vec<u8> = fs_read(path)?
     let format: str = detect_format(path, data.view_of())?
-    if format == "flac" {
+    if format == "m4a" {
+        let doc: M4aDoc = p_m4a(move data)?
+        let c: Canonical = c_m4a(doc)?
+        (c, m4a_duration_seconds(doc))
+    } else if format == "flac" {
         let doc: FlacDoc = p_flac(move data)?
         let c: Canonical = canonical_from_flac(doc)
         (c, flac_duration_seconds(doc))

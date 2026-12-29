@@ -405,6 +405,7 @@ fn strip_audio_extension(s: str) -> str {
     let low: str = std.text.lower(cur)
     if low.ends_with(".mp3") { return std.text.trim(cur[0u64..cur.len - 4u64].clone()) }
     if low.ends_with(".flac") { return std.text.trim(cur[0u64..cur.len - 5u64].clone()) }
+    if low.ends_with(".m4a") { return std.text.trim(cur[0u64..cur.len - 4u64].clone()) }
     cur
 }
 
@@ -1105,13 +1106,13 @@ fn ascii_digits_only(s: str) -> bool {
 }
 
 /// True for placeholder rip titles such as "Track 08"/"audiotrack 17"
-/// and filename-derived titles still ending in .mp3/.flac.
+/// and filename-derived titles still ending in .mp3/.flac/.m4a.
 pub fn generic_track_title(s: str) -> bool {
     let t: str = std.text.lower(std.text.trim(s))
     if t.len == 0u64 { return false }
     // A title that still carries the audio filename extension is filename
     // debris rather than reliable tag text.
-    if t.ends_with(".mp3") || t.ends_with(".flac") { return true }
+    if t.ends_with(".mp3") || t.ends_with(".flac") || t.ends_with(".m4a") { return true }
     let base: str = t.clone()
     if base.starts_with("audiotrack") {
         return ascii_digits_only(std.text.trim(base[10u64..base.len].clone()))

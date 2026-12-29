@@ -1,8 +1,8 @@
 ---
 type: Reference
 title: Audio formats and safety semantics
-description: How bloodtag reads and writes MP3 (ID3v2.2/v2.3/v2.4, ID3v1) and FLAC (Vorbis comments, picture blocks), what it preserves byte-for-byte, what it rejects, and known limitations.
-tags: [internals, formats, id3, flac, safety, limitations]
+description: How bloodtag reads and writes MP3 (ID3v2.2/v2.3/v2.4, ID3v1), FLAC (Vorbis comments, picture blocks), and M4A/MP4 audio (ISO BMFF iTunes ilst atoms), what it preserves byte-for-byte, what it rejects, and known limitations.
+tags: [internals, formats, id3, flac, m4a, mp4, safety, limitations]
 generated: { by: devin/swe-2-flash, at: "2026-12-27T07:35:00Z" }
 sources:
   - id: readme
@@ -50,11 +50,45 @@ sources:
   and `DATE` values of `"0"`/`"0000"` are treated as unset with the same
   four-digit non-zero year roundtrip rule as MP3.
 
+# M4A/MP4 (ISO BMFF iTunes ilst)
+
+- Detection uses the `ftyp` box and audio/MP4 brands (`M4A `, `M4B `, `mp42`,
+  `mp41`, `isom`, `iso2`, `qt  `), with a `.m4a` filename fallback for less
+  common ISO BMFF brands. Responses report `format: "m4a"`, `version: null`,
+  and `id3v1: null`.
+- Metadata is read from `moov`/`udta`/`meta`/`ilst`; `meta` is treated as a
+  FullBox. Canonical mappings are `\xA9nam` title, `\xA9ART` artist, `\xA9alb`
+  album, `aART` album artist, `\xA9wrt` composer, `\xA9cmt` comment, `\xA9gen`
+  genre, numeric legacy `gnre` genre fallback, `trkn`/`disk` number+total
+  pairs, `\xA9day` date/year, `\xA9lyr` lyrics, and JPEG/PNG `covr` pictures.
+  Unrecognized ilst atoms are preserved byte-for-byte, summarized in `raw`,
+  and listed in `unsupported`.
+- Rewrites use UTF-8 text data atoms and write genre as `\xA9gen` rather than
+  duplicating legacy `gnre`. Missing `udta`, `meta`, `hdlr`, or `ilst` boxes
+  are created when needed. Other moov boxes and non-canonical ilst atoms are
+  preserved.
+- Duration comes from `moov`/`mvhd` version 0 or 1 timescale/duration for
+  Discogs duration scoring.
+- DRM-protected files are rejected with `unsupported` (exit 3): major or
+  compatible brand `M4P `, or `sinf`/`drms`/`drmi` in the sample-description
+  chain.
+
+# Chunk offsets and mdat preservation
+
+`mdat` audio bytes are never rewritten. When `moov` follows `mdat`, the audio
+offset is unchanged and chunk tables are untouched. In faststart files (`moov`
+before `mdat`), bloodtag first tries to resize an immediately adjacent `free`
+box so `mdat` does not move. If `mdat` does move, every entry in every `stco`
+(32-bit) and `co64` (64-bit) table under `trak`/`mdia`/`minf`/`stbl` is shifted
+by the signed mdat displacement; overflow/underflow fails safely instead of
+wrapping.
+
 # Read pipeline
 
 Read-only inspection (`get`, `validate`, and `scan`) uses positioned reads for
-only the metadata-bearing regions: the FLAC metadata chain, or the MP3 leading
-probe/ID3v2 tag plus the ID3v1 tail. Total audio file size therefore does not
+only the metadata-bearing regions: the FLAC metadata chain, the MP3 leading
+probe/ID3v2 tag plus the ID3v1 tail, or the M4A `ftyp`/`moov` boxes while
+skipping `mdat` by offset. Total audio file size therefore does not
 trigger the 512 MiB whole-file input cap; metadata reads are instead capped at
 64 MiB so corrupt or pathological metadata remains bounded. Full reads and the
 512 MiB cap remain in effect for mutation/discogs duration paths that need them.
@@ -75,7 +109,8 @@ creation; `--force` still validates syntax and fields.
 
 - ID3v2 extended headers (v2.3/v2.4)
 - ID3v2.2 compression, and v2.3/v2.4 frame compression/encryption/grouping
-- Non-FLAC/non-MP3 inputs (`unsupported`, exit 3)
+- DRM-protected M4A/MP4 inputs (`M4P`/`sinf`/`drms`/`drmi`)
+- Non-FLAC/non-MP3/non-M4A inputs (`unsupported`, exit 3)
 
 # Limitations
 

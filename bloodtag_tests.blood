@@ -2164,7 +2164,7 @@ fn scan_write_tree(complete_title: str, comment: str) needs { std.sys.Fs } fails
     std.sys.Fs.make_dir_all("/scanroot/System Volume Information")?
     std.sys.Fs.write("/scanroot/complete.mp3", scan_complete_mp3_fixture(complete_title, "Artisté", "Rock", "1994", comment))?
     std.sys.Fs.write("/scanroot/corrupt.mp3", b"not-audio")?
-    std.sys.Fs.write("/scanroot/unsupported.m4a", b"0000")?
+    std.sys.Fs.write("/scanroot/valid.m4a", m4a_test_file(false, false))?
     std.sys.Fs.write("/scanroot/nested/v23.MP3", mp3_v23_fixture("1993", "Other"))?
     std.sys.Fs.write("/scanroot/nested/flac.flac", flac_fixture())?
     std.sys.Fs.write("/scanroot/nested/deeper/v22.mp3", mp3_v22_fixture())?
@@ -2203,8 +2203,8 @@ test "scan walks recursively, skips system directories, and summarizes formats a
         assert summary.ok
         assert summary.command == "scan"
         assert summary.root == "/scanroot"
-        assert summary.total_files == 6u64
-        assert summary.scanned_ok == 5u64
+        assert summary.total_files == 7u64
+        assert summary.scanned_ok == 6u64
         assert summary.failed == 1u64
         assert summary.written_rows == 0u64
         assert scan_format_count(summary, "mp3", .Some("2.2")) == 1u64
@@ -2212,6 +2212,7 @@ test "scan walks recursively, skips system directories, and summarizes formats a
         assert scan_format_count(summary, "mp3", .Some("2.4")) == 1u64
         assert scan_format_count(summary, "mp3", .None) == 1u64
         assert scan_format_count(summary, "flac", .None) == 1u64
+        assert scan_format_count(summary, "m4a", .None) == 1u64
         assert summary.missing.artist == 2u64
         assert summary.missing.title == 1u64
         assert summary.missing.both_artist_title == 1u64
@@ -2230,17 +2231,17 @@ test "scan no-recursive all-audio and limit control candidate selection" {
         let flat_opts: ScanOptions = scan_test_options("/scanroot")
         flat_opts.recursive = false
         let flat: ScanSummary = scan_library(flat_opts)?
-        assert flat.total_files == 2u64
-        assert flat.scanned_ok == 1u64
+        assert flat.total_files == 3u64
+        assert flat.scanned_ok == 2u64
         assert flat.failed == 1u64
 
         let all_opts: ScanOptions = scan_test_options("/scanroot")
         all_opts.all_audio = true
         let all: ScanSummary = scan_library(all_opts)?
         assert all.total_files == 7u64
-        assert all.scanned_ok == 5u64
-        assert all.failed == 2u64
-        assert all.errors.len() == 2u64
+        assert all.scanned_ok == 6u64
+        assert all.failed == 1u64
+        assert all.errors.len() == 1u64
 
         let limit_opts: ScanOptions = scan_test_options("/scanroot")
         limit_opts.limit = .Some(3u64)
@@ -2257,8 +2258,8 @@ test "scan missing-only writes only successful rows with missing canonical metad
         opts.missing_only = true
         opts.csv_path = .Some("/missing.csv")
         let summary: ScanSummary = scan_library(opts)?
-        assert summary.total_files == 6u64
-        assert summary.scanned_ok == 5u64
+        assert summary.total_files == 7u64
+        assert summary.scanned_ok == 6u64
         assert summary.failed == 1u64
         assert summary.written_rows == 4u64
         let csv: str = std.sys.Fs.read_text("/missing.csv")?
@@ -2277,7 +2278,7 @@ test "scan csv uses BOM and RFC 4180 escaping and jsonl emits valid row objects"
         opts.csv_path = .Some("/inventory.csv")
         opts.jsonl_path = .Some("/inventory.jsonl")
         let summary: ScanSummary = scan_library(opts)?
-        assert summary.written_rows == 6u64
+        assert summary.written_rows == 7u64
         assert summary.csv == .Some("/inventory.csv")
         assert summary.jsonl == .Some("/inventory.jsonl")
 
@@ -2288,7 +2289,7 @@ test "scan csv uses BOM and RFC 4180 escaping and jsonl emits valid row objects"
         assert csv_bytes[2u64] == 191u8
         let csv: str = std.sys.Fs.read_text("/inventory.csv")?
         let lines: Vec<str> = csv.lines()
-        assert lines.len() == 7u64
+        assert lines.len() == 8u64
         assert lines[0u64].contains("full_path,rel_path,subfolder")
         assert csv.contains("\"Comma, \"\"Quote\"\" é\"")
         assert csv.contains("one  two")
@@ -2300,7 +2301,7 @@ test "scan csv uses BOM and RFC 4180 escaping and jsonl emits valid row objects"
 
         let jsonl: str = std.sys.Fs.read_text("/inventory.jsonl")?
         let rows: Vec<str> = jsonl.lines()
-        assert rows.len() == 6u64
+        assert rows.len() == 7u64
         for i in 0..rows.len() {
             let line: str = rows[i].clone()
             if line.contains("\"ok\":true") {
@@ -2706,4 +2707,570 @@ test "positioned metadata reads cap oversized declared metadata" {
         std.sys.Fs.write("/oversize-metadata.mp3", mp3_oversize_metadata_header_fixture())?
         assert read_metadata_error_code("/oversize-metadata.mp3") == "too_large"
     }
+}
+
+fn m4a_test_box(typ: Vec<u8>, move body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n: u64 = body.len() + 8u64
+    out.push(((n >> 24u64) & 255u64).to_u8())
+    out.push(((n >> 16u64) & 255u64).to_u8())
+    out.push(((n >> 8u64) & 255u64).to_u8())
+    out.push((n & 255u64).to_u8())
+    out.push_bytes(typ)
+    out.push_bytes(body)
+    out
+}
+
+fn m4a_test_data_item(typ: Vec<u8>, data_type: u8, move payload: Vec<u8>) -> Vec<u8> {
+    let db: Vec<u8> = []
+    db.push(0u8)
+    db.push(0u8)
+    db.push(0u8)
+    db.push(data_type)
+    db.push(0u8)
+    db.push(0u8)
+    db.push(0u8)
+    db.push(0u8)
+    db.push_bytes(payload)
+    m4a_test_box(typ, m4a_test_box(b"data", db))
+}
+
+fn m4a_test_text_item(typ: Vec<u8>, text: str) -> Vec<u8> {
+    m4a_test_data_item(typ, 1u8, std.bytes.of_str(text))
+}
+
+fn m4a_test_pair_payload(n: u64, total: u64) -> Vec<u8> {
+    let p: Vec<u8> = []
+    p.push(0u8)
+    p.push(0u8)
+    p.push(((n >> 8u64) & 255u64).to_u8())
+    p.push((n & 255u64).to_u8())
+    p.push(((total >> 8u64) & 255u64).to_u8())
+    p.push((total & 255u64).to_u8())
+    p.push(0u8)
+    p.push(0u8)
+    p
+}
+
+fn m4a_test_mvhd(v1: bool) -> Vec<u8> {
+    let body: Vec<u8> = []
+    if v1 {
+        body.push(1u8)
+    } else {
+        body.push(0u8)
+    }
+    body.push(0u8)
+    body.push(0u8)
+    body.push(0u8)
+    if v1 {
+        for _ in 0..16u64 { body.push(0u8) }
+        body.push(0u8)
+        body.push(0u8)
+        body.push(3u8)
+        body.push(232u8)
+        for _ in 0..7u64 { body.push(0u8) }
+        body.push(200u8)
+    } else {
+        for _ in 0..8u64 { body.push(0u8) }
+        body.push(0u8)
+        body.push(0u8)
+        body.push(3u8)
+        body.push(232u8)
+        body.push(0u8)
+        body.push(0u8)
+        body.push(0u8)
+        body.push(200u8)
+    }
+    m4a_test_box(b"mvhd", body)
+}
+
+fn m4a_test_offsets_box(typ: Vec<u8>, wide: bool) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for _ in 0..4u64 { body.push(0u8) }
+    body.push(0u8)
+    body.push(0u8)
+    body.push(0u8)
+    body.push(1u8)
+    if wide {
+        for _ in 0..7u64 { body.push(0u8) }
+        body.push(200u8)
+    } else {
+        body.push(0u8)
+        body.push(0u8)
+        body.push(0u8)
+        body.push(200u8)
+    }
+    m4a_test_box(typ, body)
+}
+
+fn m4a_test_trak() -> Vec<u8> {
+    let stbl_body: Vec<u8> = []
+    stbl_body.push_bytes(m4a_test_offsets_box(b"stco", false))
+    stbl_body.push_bytes(m4a_test_offsets_box(b"co64", true))
+    let minf_body: Vec<u8> = m4a_test_box(b"stbl", stbl_body)
+    let mdia_body: Vec<u8> = m4a_test_box(b"minf", minf_body)
+    m4a_test_box(b"trak", m4a_test_box(b"mdia", mdia_body))
+}
+
+fn m4a_test_ilst() -> Vec<u8> {
+    let items: Vec<u8> = []
+    items.push_bytes(m4a_test_text_item(b"\xa9nam", "M4A Song"))
+    items.push_bytes(m4a_test_text_item(b"\xa9ART", "M4A Artist"))
+    items.push_bytes(m4a_test_text_item(b"\xa9alb", "M4A Album"))
+    items.push_bytes(m4a_test_text_item(b"aART", "M4A Album Artist"))
+    items.push_bytes(m4a_test_text_item(b"\xa9wrt", "M4A Composer"))
+    items.push_bytes(m4a_test_text_item(b"\xa9cmt", "M4A Comment"))
+    items.push_bytes(m4a_test_text_item(b"\xa9gen", "Electronic"))
+    let gnre_payload: Vec<u8> = []
+    gnre_payload.push(0u8)
+    gnre_payload.push(18u8)
+    items.push_bytes(m4a_test_data_item(b"gnre", 0u8, gnre_payload))
+    items.push_bytes(m4a_test_data_item(b"trkn", 0u8, m4a_test_pair_payload(3u64, 12u64)))
+    items.push_bytes(m4a_test_data_item(b"disk", 0u8, m4a_test_pair_payload(1u64, 2u64)))
+    items.push_bytes(m4a_test_text_item(b"\xa9day", "2020-05-01"))
+    items.push_bytes(m4a_test_text_item(b"\xa9lyr", "M4A lyrics"))
+    items.push_bytes(m4a_test_data_item(b"covr", 13u8, b"\xff\xd8JPEG"))
+    items.push_bytes(m4a_test_data_item(b"covr", 14u8, b"\x89PNG"))
+    items.push_bytes(m4a_test_data_item(b"tmpo", 21u8, b"\x00\x7b"))
+    m4a_test_box(b"ilst", items)
+}
+
+fn m4a_test_meta() -> Vec<u8> {
+    let body: Vec<u8> = []
+    for _ in 0..4u64 { body.push(0u8) }
+    body.push_bytes(m4a_test_box(b"hdlr", b"\x00\x00\x00\x00"))
+    body.push_bytes(m4a_test_ilst())
+    m4a_test_box(b"meta", body)
+}
+
+fn m4a_test_moov(v1: bool) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_bytes(m4a_test_mvhd(v1))
+    body.push_bytes(m4a_test_trak())
+    body.push_bytes(m4a_test_box(b"udta", m4a_test_meta()))
+    m4a_test_box(b"moov", body)
+}
+
+fn m4a_test_file(moov_first: bool, v1: bool) -> Vec<u8> {
+    let ftyp_body: Vec<u8> = []
+    ftyp_body.push_bytes(b"M4A ")
+    for _ in 0..4u64 { ftyp_body.push(0u8) }
+    ftyp_body.push_bytes(b"mp42")
+    ftyp_body.push_bytes(b"isom")
+    let ftyp: Vec<u8> = m4a_test_box(b"ftyp", ftyp_body)
+    let mdat: Vec<u8> = m4a_test_box(b"mdat", b"M4A-AUDIO-BYTES")
+    let moov: Vec<u8> = m4a_test_moov(v1)
+    let out: Vec<u8> = []
+    out.push_bytes(ftyp)
+    if moov_first {
+        out.push_bytes(moov)
+        out.push_bytes(mdat)
+    } else {
+        out.push_bytes(mdat)
+        out.push_bytes(moov)
+    }
+    out
+}
+
+test "m4a parses canonical ilst atoms pictures raw atoms and mvhd duration" {
+    let doc: M4aDoc = parse_m4a(m4a_test_file(false, false))?
+    let c: Canonical = canonical_from_m4a(doc)?
+    assert c.title == .Some("M4A Song")
+    assert c.artist == .Some("M4A Artist")
+    assert c.album == .Some("M4A Album")
+    assert c.album_artist == .Some("M4A Album Artist")
+    assert c.composer == .Some("M4A Composer")
+    assert c.comment == .Some("M4A Comment")
+    assert c.genre == .Some("Electronic")
+    assert c.track_number == .Some(3u64)
+    assert c.track_total == .Some(12u64)
+    assert c.disc_number == .Some(1u64)
+    assert c.disc_total == .Some(2u64)
+    assert c.date == .Some("2020-05-01")
+    assert c.year == .Some("2020")
+    assert c.lyrics == .Some("M4A lyrics")
+    assert c.pictures.len() == 2u64
+    assert c.pictures[0].mime_type == "image/jpeg"
+    assert c.pictures[0].kind == 3u64
+    assert c.pictures[0].data == b"\xff\xd8JPEG"
+    assert c.pictures[1].mime_type == "image/png"
+    assert c.pictures[1].data == b"\x89PNG"
+    assert doc.duration_s.is_some()
+    match doc.duration_s {
+        .Some(d) => assert d > 0.19 && d < 0.21,
+        .None => assert false,
+    }
+    assert doc.unsupported.len() == 1u64
+    assert doc.unsupported[0] == "tmpo"
+    let raw: Vec<RawItem> = m4a_raw_items(doc)
+    assert raw.len() == 15u64
+}
+
+test "m4a parses mvhd version one duration and legacy gnre fallback" {
+    let doc: M4aDoc = parse_m4a(m4a_test_file(false, true))?
+    match doc.duration_s {
+        .Some(d) => assert d > 0.19 && d < 0.21,
+        .None => assert false,
+    }
+    assert m4a_atom_name(M4A_ITEM_NAM) == "©nam"
+    assert m4a_atom_name(0x2A2A2A2Au64) == "\x2a\x2a\x2a\x2a"
+}
+
+fn m4a_test_top_pos(move data: Vec<u8>, typ: u64) -> (u64, u64) fails { AppError } {
+    let doc: M4aDoc = parse_m4a(move data)?
+    for i in 0..doc.top.len() {
+        if doc.top[i].typ == typ {
+            return (doc.top[i].start, doc.top[i].start + doc.top[i].size)
+        }
+    }
+    fail AppError { code: "malformed", message: "missing expected M4A box" }
+}
+
+fn m4a_test_mdat_bytes(move data: Vec<u8>) -> Vec<u8> fails { AppError } {
+    let (start, end) = m4a_test_top_pos(data.clone(), M4A_ATOM_MDAT)?
+    if end - start < 8u64 { return [] }
+    data[start + 8u64..end].to_vec()
+}
+
+fn m4a_find_box_recursive(b: M4aBox, typ: u64) -> Option<M4aBox> {
+    if b.typ == typ { return .Some(b.clone()) }
+    for i in 0..b.children.len() {
+        match m4a_find_box_recursive(b.children[i].clone(), typ) {
+            .Some(x) => return .Some(x),
+            .None => (),
+        }
+    }
+    .None
+}
+
+fn m4a_test_chunk_entry(move data: Vec<u8>, typ: u64) -> u64 fails { AppError } {
+    let doc: M4aDoc = parse_m4a(move data)?
+    match doc.moov {
+        .Some(moov) => {
+            match m4a_find_box_recursive(moov, typ) {
+                .Some(b) => {
+                    let at: u64 = b.header_size + 8u64
+                    if typ == M4A_ATOM_CO64 { be64(b.raw.view_of(), at) } else { be32(b.raw.view_of(), at) }
+                },
+                .None => fail AppError { code: "malformed", message: "missing chunk offset box" },
+            }
+        },
+        .None => fail AppError { code: "malformed", message: "missing moov box" },
+    }
+}
+
+test "m4a roundtrip moov after mdat preserves mdat and unknown ilst atom bytes" {
+    let original: Vec<u8> = m4a_test_file(false, false)
+    let original_mdat: Vec<u8> = m4a_test_mdat_bytes(original.clone())?
+    let doc: M4aDoc = parse_m4a(original)?
+    let c: Canonical = canonical_from_m4a(doc)?
+    let unknown_raw: Vec<u8> = []
+    for i in 0..doc.items.len() {
+        if doc.items[i].typ == 0x746D706Fu64 { unknown_raw = doc.items[i].raw.clone() }
+    }
+    assert unknown_raw.len() > 0u64
+    let rewritten: Vec<u8> = serialize_m4a(doc, c)?
+    assert m4a_test_mdat_bytes(rewritten.clone())? == original_mdat
+    assert m4a_bytes_contain(rewritten.view_of(), unknown_raw.view_of())
+    let doc2: M4aDoc = parse_m4a(rewritten.clone())?
+    let c2: Canonical = canonical_from_m4a(doc2)?
+    assert c2.title == .Some("M4A Song")
+    assert c2.artist == .Some("M4A Artist")
+    assert c2.track_number == .Some(3u64)
+    assert c2.pictures.len() == 2u64
+    assert doc2.unsupported.len() == 1u64
+    for i in 0..doc2.items.len() {
+        assert doc2.items[i].typ != M4A_ITEM_GNRE
+    }
+    assert verify_bytes("m4a", rewritten, c)?
+}
+
+test "m4a faststart rewrite shifts stco and co64 by exact mdat delta" {
+    let original: Vec<u8> = m4a_test_file(true, false)
+    let (old_mdat_start, _old_end) = m4a_test_top_pos(original.clone(), M4A_ATOM_MDAT)?
+    let original_mdat: Vec<u8> = m4a_test_mdat_bytes(original.clone())?
+    let old_stco: u64 = m4a_test_chunk_entry(original.clone(), M4A_ATOM_STCO)?
+    let old_co64: u64 = m4a_test_chunk_entry(original, M4A_ATOM_CO64)?
+    let doc: M4aDoc = parse_m4a(m4a_test_file(true, false))?
+    let c: Canonical = canonical_from_m4a(doc)?
+    let rewritten: Vec<u8> = serialize_m4a(doc, c)?
+    let (new_mdat_start, _new_end) = m4a_test_top_pos(rewritten.clone(), M4A_ATOM_MDAT)?
+    let delta: i64 = new_mdat_start.to_i64() - old_mdat_start.to_i64()
+    assert delta != 0i64
+    let new_stco: u64 = m4a_test_chunk_entry(rewritten.clone(), M4A_ATOM_STCO)?
+    let new_co64: u64 = m4a_test_chunk_entry(rewritten.clone(), M4A_ATOM_CO64)?
+    assert new_stco.to_i64() == old_stco.to_i64() + delta
+    assert new_co64.to_i64() == old_co64.to_i64() + delta
+    assert m4a_test_mdat_bytes(rewritten.clone())? == original_mdat
+    assert verify_bytes("m4a", rewritten, c)?
+}
+
+fn m4a_test_file_large_mdat() -> Vec<u8> {
+    let ftyp_body: Vec<u8> = []
+    ftyp_body.push_bytes(b"M4A ")
+    for _ in 0..4u64 { ftyp_body.push(0u8) }
+    ftyp_body.push_bytes(b"mp42")
+    let ftyp: Vec<u8> = m4a_test_box(b"ftyp", ftyp_body)
+    let audio: Vec<u8> = []
+    for i in 0..5000u64 { audio.push((i % 251u64).to_u8()) }
+    let mdat: Vec<u8> = m4a_test_box(b"mdat", audio)
+    let out: Vec<u8> = []
+    out.push_bytes(ftyp)
+    out.push_bytes(mdat)
+    out.push_bytes(m4a_test_moov(false))
+    out
+}
+
+fn m4a_test_file_faststart_free() -> Vec<u8> {
+    let ftyp_body: Vec<u8> = []
+    ftyp_body.push_bytes(b"M4A ")
+    for _ in 0..4u64 { ftyp_body.push(0u8) }
+    ftyp_body.push_bytes(b"mp42")
+    let ftyp: Vec<u8> = m4a_test_box(b"ftyp", ftyp_body)
+    let free_body: Vec<u8> = []
+    for _ in 0..192u64 { free_body.push(0u8) }
+    let free: Vec<u8> = m4a_test_box(b"free", free_body)
+    let mdat: Vec<u8> = m4a_test_box(b"mdat", b"M4A-AUDIO-BYTES")
+    let out: Vec<u8> = []
+    out.push_bytes(ftyp)
+    out.push_bytes(m4a_test_moov(false))
+    out.push_bytes(free)
+    out.push_bytes(mdat)
+    out
+}
+
+fn m4a_test_file_drm_sinf() -> Vec<u8> {
+    let ftyp_body: Vec<u8> = []
+    ftyp_body.push_bytes(b"M4A ")
+    for _ in 0..4u64 { ftyp_body.push(0u8) }
+    let ftyp: Vec<u8> = m4a_test_box(b"ftyp", ftyp_body)
+    let moov_body: Vec<u8> = []
+    moov_body.push_bytes(m4a_test_mvhd(false))
+    moov_body.push_bytes(m4a_test_box(b"sinf", []))
+    let out: Vec<u8> = []
+    out.push_bytes(ftyp)
+    out.push_bytes(m4a_test_box(b"mdat", b"AUDIO"))
+    out.push_bytes(m4a_test_box(b"moov", moov_body))
+    out
+}
+
+fn m4a_test_file_drm_brand() -> Vec<u8> {
+    let ftyp_body: Vec<u8> = []
+    ftyp_body.push_bytes(b"M4P ")
+    for _ in 0..4u64 { ftyp_body.push(0u8) }
+    let out: Vec<u8> = []
+    out.push_bytes(m4a_test_box(b"ftyp", ftyp_body))
+    out.push_bytes(m4a_test_box(b"mdat", b"AUDIO"))
+    out.push_bytes(m4a_test_moov(false))
+    out
+}
+
+fn m4a_test_file_drm_sample_entry() -> Vec<u8> {
+    let sample_body: Vec<u8> = []
+    for _ in 0..28u64 { sample_body.push(0u8) }
+    sample_body.push_bytes(m4a_test_box(b"sinf", []))
+    let entry: Vec<u8> = m4a_test_box(b"mp4a", sample_body)
+    let stsd_body: Vec<u8> = []
+    for _ in 0..7u64 { stsd_body.push(0u8) }
+    stsd_body.push(1u8)
+    stsd_body.push_bytes(entry)
+    let stbl_body: Vec<u8> = m4a_test_box(b"stsd", stsd_body)
+    let minf_body: Vec<u8> = m4a_test_box(b"stbl", stbl_body)
+    let mdia_body: Vec<u8> = m4a_test_box(b"minf", minf_body)
+    let moov_body: Vec<u8> = []
+    moov_body.push_bytes(m4a_test_mvhd(false))
+    moov_body.push_bytes(m4a_test_box(b"trak", m4a_test_box(b"mdia", mdia_body)))
+    let ftyp_body: Vec<u8> = []
+    ftyp_body.push_bytes(b"M4A ")
+    for _ in 0..4u64 { ftyp_body.push(0u8) }
+    let out: Vec<u8> = []
+    out.push_bytes(m4a_test_box(b"ftyp", ftyp_body))
+    out.push_bytes(m4a_test_box(b"mdat", b"AUDIO"))
+    out.push_bytes(m4a_test_box(b"moov", moov_body))
+    out
+}
+
+fn m4a_test_file_compatible_m4p() -> Vec<u8> {
+    let ftyp_body: Vec<u8> = []
+    ftyp_body.push_bytes(b"iso5")
+    for _ in 0..4u64 { ftyp_body.push(0u8) }
+    ftyp_body.push_bytes(b"M4P ")
+    let out: Vec<u8> = []
+    out.push_bytes(m4a_test_box(b"ftyp", ftyp_body))
+    out.push_bytes(m4a_test_box(b"mdat", b"AUDIO"))
+    out.push_bytes(m4a_test_moov(false))
+    out
+}
+
+fn m4a_test_file_unknown_brand() -> Vec<u8> {
+    let ftyp_body: Vec<u8> = []
+    ftyp_body.push_bytes(b"iso5")
+    for _ in 0..4u64 { ftyp_body.push(0u8) }
+    ftyp_body.push_bytes(b"iso5")
+    let out: Vec<u8> = []
+    out.push_bytes(m4a_test_box(b"ftyp", ftyp_body))
+    out.push_bytes(m4a_test_box(b"mdat", b"AUDIO"))
+    out.push_bytes(m4a_test_moov(false))
+    out
+}
+
+fn m4a_error_code(move data: Vec<u8>) -> str {
+    try {
+        let _doc: M4aDoc = parse_m4a(move data)?
+        ""
+    } catch {
+        e => e.code.clone(),
+    }
+}
+
+test "m4a inspect reports m4a null version and null id3v1" {
+    let row: TagOk = inspect_bytes("song.m4a", m4a_test_file(false, false), "get")?
+    assert row.format == "m4a"
+    assert row.version == .None
+    assert row.id3v1 == .None
+    assert row.fields.title == .Some("M4A Song")
+    assert row.unsupported.len() == 1u64
+    assert row.raw.len() == 15u64
+}
+
+test "m4a legacy gnre decodes one based ID3 genre when text genre absent" {
+    let payload: Vec<u8> = []
+    payload.push(0u8)
+    payload.push(19u8)
+    let atom: M4aDataAtom = M4aDataAtom { data_type: 0u64, payload }
+    let items: Vec<M4aItem> = []
+    items.push(M4aItem { typ: M4A_ITEM_GNRE, raw: [], data: [atom] })
+    let doc: M4aDoc = M4aDoc { data: [], top: [], moov: .None, items, duration_s: .None, unsupported: [], warnings: [], drm: false }
+    let c: Canonical = canonical_from_m4a(doc)?
+    assert c.genre == .Some("Techno")
+}
+
+test "m4a rejects DRM sinf and M4P brand as unsupported" {
+    assert m4a_error_code(m4a_test_file_drm_sinf()) == "unsupported"
+    assert m4a_error_code(m4a_test_file_drm_brand()) == "unsupported"
+    assert m4a_error_code(m4a_test_file_drm_sample_entry()) == "unsupported"
+    assert m4a_error_code(m4a_test_file_compatible_m4p()) == "unsupported"
+    assert exit_for("unsupported") == 3u8
+}
+
+test "m4a extension fallback inspects ISO BMFF with an unrecognized brand" {
+    let data: Vec<u8> = m4a_test_file_unknown_brand()
+    assert !m4a_probe(data.view_of())
+    assert detect_format("fallback.m4a", data.view_of())? == "m4a"
+    let row: TagOk = inspect_bytes("fallback.m4a", data, "get")?
+    assert row.format == "m4a"
+    assert row.fields.title == .Some("M4A Song")
+}
+
+test "m4a picture patch normalizes covr-only kind and description" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/cover.m4a", m4a_test_file(false, false))?
+        let patch: Patch = dg_empty_patch()
+        patch.pictures = .Some([PictureIn {
+            kind: 0u64,
+            mime_type: "image/png".clone(),
+            description: "cover".clone(),
+            data_base64: .Some("AAAA".clone()),
+            path: .None,
+        }])
+        let prep: Prep = prepare_set("/cover.m4a", patch)?
+        assert prep.canonical.pictures.len() == 1u64
+        assert prep.canonical.pictures[0].kind == 3u64
+        assert prep.canonical.pictures[0].description == ""
+        assert prep.pictures.len() == 1u64
+        assert verify_bytes("m4a", prep.bytes, prep.canonical)?
+    }
+}
+
+test "m4a free padding absorbs faststart metadata growth without moving mdat" {
+    let original: Vec<u8> = m4a_test_file_faststart_free()
+    let (old_mdat_start, _old_end) = m4a_test_top_pos(original.clone(), M4A_ATOM_MDAT)?
+    let (old_free_start, old_free_end) = m4a_test_top_pos(original.clone(), M4A_ATOM_FREE)?
+    let old_stco: u64 = m4a_test_chunk_entry(original.clone(), M4A_ATOM_STCO)?
+    let doc: M4aDoc = parse_m4a(original.clone())?
+    let c: Canonical = canonical_from_m4a(doc)?
+    c.title = .Some("A much longer M4A title forcing the metadata atom set to grow")
+    let rewritten: Vec<u8> = serialize_m4a(doc, c)?
+    let (new_mdat_start, _new_end) = m4a_test_top_pos(rewritten.clone(), M4A_ATOM_MDAT)?
+    let (new_free_start, new_free_end) = m4a_test_top_pos(rewritten.clone(), M4A_ATOM_FREE)?
+    assert new_mdat_start == old_mdat_start
+    let free_shift: u64 = new_free_start - old_free_start
+    assert free_shift > 0u64
+    assert new_free_end == old_free_end
+    assert new_free_end - new_free_start + free_shift == old_free_end - old_free_start
+    assert m4a_test_chunk_entry(rewritten.clone(), M4A_ATOM_STCO)? == old_stco
+    assert verify_bytes("m4a", rewritten, c)?
+}
+
+test "m4a positioned metadata read skips mdat bytes and inspects like full input" {
+    provide { std.sys.MemFs } {
+        let full: Vec<u8> = m4a_test_file_large_mdat()
+        std.sys.Fs.write("/large.m4a", full)?
+        let partial: Vec<u8> = fs_read_tag_metadata("/large.m4a")?
+        let complete: Vec<u8> = std.sys.Fs.read("/large.m4a")?
+        assert partial.len() < complete.len()
+        assert partial.len() < 2048u64
+        assert !m4a_bytes_contain(partial.view_of(), b"mdat")
+        let a: TagOk = inspect_bytes("/large.m4a", partial, "get")?
+        let b: TagOk = inspect_bytes("/large.m4a", complete, "get")?
+        assert a.format == "m4a"
+        assert a.fields.title == b.fields.title
+        assert a.fields.artist == b.fields.artist
+        assert a.fields.track_number == b.fields.track_number
+        assert a.raw.len() == b.raw.len()
+        assert a.unsupported.len() == b.unsupported.len()
+    }
+}
+
+test "sibling hint discovers and reads m4a candidates" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m4a-sibling")?
+        let target: str = "/m4a-sibling/A1 - M4A Song (Club Mix).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        std.sys.Fs.write("/m4a-sibling/A2 - M4A Song (Underground Mix).m4a", m4a_test_file(false, false))?
+        assert audio_sibling_filename("A2 - M4A Song (Underground Mix).m4a")
+        let outcome: SiblingHintOutcome = infer_sibling_hint(target, std.Default.default())
+        assert outcome.hint.is_some()
+        let h: SiblingHint = outcome.hint.unwrap_or(SiblingHint { artist: "", title: "", source_file: "" })
+        assert h.artist == "M4A Artist"
+        assert h.source_file.ends_with(".m4a")
+    }
+}
+
+fn m4a_test_file_without_udta() -> Vec<u8> {
+    let ftyp_body: Vec<u8> = []
+    ftyp_body.push_bytes(b"M4A ")
+    for _ in 0..4u64 { ftyp_body.push(0u8) }
+    let moov_body: Vec<u8> = []
+    moov_body.push_bytes(m4a_test_mvhd(false))
+    moov_body.push_bytes(m4a_test_trak())
+    let out: Vec<u8> = []
+    out.push_bytes(m4a_test_box(b"ftyp", ftyp_body))
+    out.push_bytes(m4a_test_box(b"mdat", b"AUDIO"))
+    out.push_bytes(m4a_test_box(b"moov", moov_body))
+    out
+}
+
+test "m4a rewrite creates missing udta meta hdlr and ilst" {
+    let doc: M4aDoc = parse_m4a(m4a_test_file_without_udta())?
+    let c: Canonical = std.Default.default()
+    c.title = .Some("Created Title")
+    c.artist = .Some("Created Artist")
+    c.track_number = .Some(2u64)
+    let rewritten: Vec<u8> = serialize_m4a(doc, c)?
+    let doc2: M4aDoc = parse_m4a(rewritten.clone())?
+    let got: Canonical = canonical_from_m4a(doc2)?
+    assert got.title == .Some("Created Title")
+    assert got.artist == .Some("Created Artist")
+    assert got.track_number == .Some(2u64)
+    match doc2.moov {
+        .Some(moov) => {
+            assert m4a_find_box_recursive(moov.clone(), M4A_ATOM_UDTA).is_some()
+            assert m4a_find_box_recursive(moov.clone(), M4A_ATOM_META).is_some()
+            assert m4a_find_box_recursive(moov.clone(), M4A_ATOM_HDLR).is_some()
+            assert m4a_find_box_recursive(moov, M4A_ATOM_ILST).is_some()
+        },
+        .None => assert false,
+    }
+    assert verify_bytes("m4a", rewritten, c)?
 }

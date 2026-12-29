@@ -25,6 +25,7 @@ sources:
 | [bin.blood](../../bin.blood) | Endian/synchsafe/UTF-8/Latin-1 primitives. |
 | [mp3.blood](../../mp3.blood) | ID3v2.2/v2.3/v2.4 parse, ID3v2.4 write/upgrade, ID3v1 sync. |
 | [flac.blood](../../flac.blood) | FLAC block chain, Vorbis comments, picture blocks. |
+| [m4a.blood](../../m4a.blood) | ISO BMFF box parsing, iTunes `ilst` metadata, `mvhd` duration, DRM rejection, chunk-offset-safe rewriting. |
 | [tags.blood](../../tags.blood) | Canonical mapping and patch application. |
 | [bloodtag_tests.blood](../../bloodtag_tests.blood) | Unit tests (`blood test --engine vm`). |
 | [schemas/](../../schemas/) | JSON Schema documents for agent contracts. |

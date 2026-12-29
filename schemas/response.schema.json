@@ -7,7 +7,7 @@
     "ok": { "type": "boolean" },
     "command": { "type": "string", "enum": ["get", "set", "validate", "scan", "batch", "discogs"] },
     "file": { "type": ["string", "null"] },
-    "format": { "type": ["string", "null"], "enum": ["mp3", "flac", null] },
+    "format": { "type": ["string", "null"], "enum": ["mp3", "flac", "m4a", null] },
     "version": { "type": ["string", "null"] },
     "id3v1": { "type": ["boolean", "null"] },
     "fields": {

@@ -1,12 +1,12 @@
 ---
 name: bloodtag
-description: Inspect, scan, validate, patch, and Discogs-backfill metadata on MP3 (ID3v2.2/v2.3/v2.4) and FLAC (Vorbis comments) audio files using the bloodtag CLI in this repository. Use when a user asks to read, inventory, fix, normalize, batch-edit, or backfill tags on audio files.
+description: Inspect, scan, validate, patch, and Discogs-backfill metadata on MP3 (ID3v2.2/v2.3/v2.4), FLAC (Vorbis comments), and M4A/MP4 audio (ISO BMFF iTunes ilst atoms) files using the bloodtag CLI in this repository. Use when a user asks to read, inventory, fix, normalize, batch-edit, or backfill tags on audio files.
 ---
 
 # bloodtag
 
 `bloodtag` is a Windows CLI (written in Blood) for AI agents to inspect, validate,
-and edit metadata on MP3 and FLAC files. Every command prints exactly one JSON
+and edit metadata on MP3, FLAC, and M4A/MP4 audio files. Every command prints exactly one JSON
 object on stdout; diagnostics go to stderr. Exit codes: `0` ok, `1`
 operational/IO, `2` bad JSON/request, `3` unsupported/unsafe, `4`
 post-write verification failed.
@@ -37,7 +37,7 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
 - `get` / `validate` — parse and report canonical `fields`, `pictures` (metadata
   only, never bytes), `raw` frame/block summary, `unsupported`, `warnings`,
   `format`, `version`, `id3v1`. `validate` is the preflight check.
-- `scan` — recursively inventories `.mp3`/`.flac` in one process using positioned metadata reads; optionally streams CSV/JSONL rows and summarizes missing artist/title/year/genre plus parse errors.
+- `scan` — recursively inventories `.mp3`/`.flac`/`.m4a` in one process using positioned metadata reads; optionally streams CSV/JSONL rows and summarizes missing artist/title/year/genre plus parse errors.
 - `set` — reads a **patch JSON object from stdin**, applies it, backs up,
   writes atomically, re-parses and verifies, returns the resulting metadata.
 - `batch` — reads a manifest JSON file; every operation is validated in memory
@@ -56,8 +56,8 @@ bloodtag scan E:\Music --missing-only --csv missing.csv
 
 - Recursive by default; `--no-recursive` inspects only immediate children. Skips
   `$RECYCLE.BIN`, `System Volume Information`, `found.000`, and `.git`.
-- `--all-audio` includes `.m4a`, `.wav`, `.aif`, `.aiff`, `.wma`, `.ogg`,
-  `.opus`, and `.aac` as unsupported rows/counters.
+- `--all-audio` includes `.wav`, `.aif`, `.aiff`, `.wma`, `.ogg`, `.opus`,
+  and `.aac` as unsupported rows/counters (`.m4a` is supported by default).
 - `--missing-only` writes only successfully parsed rows missing artist, title,
   year, or genre (`Other`/`Unknown`/`None`/URL spam genres count as missing).
 - `--limit N` samples the first N candidates. `--progress` writes only to stderr.
@@ -85,6 +85,8 @@ bloodtag scan E:\Music --missing-only --csv missing.csv
 - Omitted fields are unchanged; JSON `null` == omitted — use `clear` to delete.
 - Unknown fields are rejected. `pictures` replaces the whole list; each entry
   needs exactly one of `data_base64` or `path` and an `image/*` `mime_type`.
+  M4A `covr` accepts only JPEG/PNG and cannot store picture descriptions or
+  non-front-cover types; those are normalized to front-cover/empty.
 - `date`/`year` are kept consistent automatically. Placeholder zero values
   (`"0"`, `"0000"`) are treated as unset; `year` is populated only for a valid
   four-digit non-zero year so it roundtrips through `TDRC`/ID3v1.
@@ -137,8 +139,8 @@ artist `"Unknown"`/`"Unknown Artist"`/`"Unknown Artists"` (case-insensitive),
 genre `"Other"`/`"Unknown"`/`"None"` (case-insensitive), genre/album values
 containing URL/domain spam (`www.`, `http://`, `https://`, or common TLDs such
 as `.com`/`.net`/`.org`), zero date/year `"0"`/`"0000"`, generic CD-rip titles
-such as `Track 08` or `audiotrack 17`, and any title still ending in `.mp3` or
-`.flac`:
+such as `Track 08` or `audiotrack 17`, and any title still ending in `.mp3`,
+`.flac`, or `.m4a`:
 
 - Search: `album_artist`/`artist` + `album`, else `artist` + `track` (title).
   Candidate discovery is a rate-gated fallback ladder for vinyl/12-inch singles:
@@ -156,7 +158,7 @@ such as `Track 08` or `audiotrack 17`, and any title still ending in `.mp3` or
   year use the smaller `duration_diff_s`.
 - DJ/ripper cleanup before search and track matching strips leading BPM +
   Camelot prefixes (`150 - 3A -`, `130 5A`), numeric/vinyl positions
-  (`031_`, `208 -`, `08-`, `A1 -`, `B02-`), `.mp3`/`.flac` suffixes, duplicate
+  (`031_`, `208 -`, `08-`, `A1 -`, `B02-`), `.mp3`/`.flac`/`.m4a` suffixes, duplicate
   `(1)` markers, `(unknown mix)`, domain tags such as `(0daymusic.org)`, bare
   trailing URL/domain spam such as ` www.0dayrelease.com` or `.0dayrelease.com`,
   and bracketed ripper stamps. Musical descriptors such as `(Extended Mix)`,
@@ -181,7 +183,7 @@ such as `Track 08` or `audiotrack 17`, and any title still ending in `.mp3` or
 - **Sibling hints:** `--sibling-hints` / batch `"sibling_hints": true` is off
   by default. When a file still has no artist after tags/patch and stronger
   AcoustID/recognizer evidence, bloodtag derives the normalized base title
-  from the real title tag or filename, scans only sibling `.mp3`/`.flac`
+  from the real title tag or filename, scans only sibling `.mp3`/`.flac`/`.m4a`
   filenames with the same base title, and reads tags only from those matches.
   It excludes short/generic titles, requires normalized artist consensus
   across tagged matches, and requires agreement with any explicit `Artist - Title`
@@ -325,10 +327,17 @@ self-contained executable/wrapper there; use batch `args` for an interpreter.
 - ID3v2 unsynchronisation is supported: tag-level for v2.2/v2.3 and per-frame
   (including data-length indicators) for v2.4. Rewrites emit clean
   non-unsynchronised ID3v2.4.
+- M4A/MP4 iTunes `ilst` atoms are supported for the same canonical fields.
+  `mdat` audio and unknown `ilst` atoms are preserved. Faststart rewrites
+  resize adjacent `free` padding or shift every `stco`/`co64` chunk offset by
+  the exact `mdat` movement. DRM (`M4P` or `sinf`/`drms`/`drmi`) errors
+  `unsupported` with exit 3.
 - Rejected rather than rewritten: ID3v2 extended headers,
-  compressed/encrypted/grouped frames. Non-MP3/FLAC inputs error `unsupported`.
+  compressed/encrypted/grouped frames. DRM-protected M4A and
+  non-MP3/FLAC/M4A inputs error `unsupported`.
 - Output MP3 tags normalize to ID3v2.4 UTF-8 (including v2.2/v2.3 upgrades;
-  v2.2 `PIC` becomes APIC with `image/jpeg`/`image/png` MIME types).
+  v2.2 `PIC` becomes APIC with `image/jpeg`/`image/png` MIME types). M4A output
+  writes UTF-8 `\xA9gen` instead of legacy numeric `gnre`; cover art is JPEG/PNG `covr`.
 
 ## Repo layout
 
@@ -336,5 +345,6 @@ self-contained executable/wrapper there; use batch `args` for an interpreter.
 `siblings.blood` filename-first sibling inference/indexes and filename hints ·
 `acoustid.blood` fpcalc/AcoustID ranking/conflict detection/MusicBrainz preflight ·
 `recognizer.blood` external recognizer process hook ·
-`model.blood` types, `mp3.blood` ID3v2.2/v2.3/v2.4 parser/upgrader, `flac.blood` parser, `tags.blood` patch
+`model.blood` types, `mp3.blood` ID3v2.2/v2.3/v2.4 parser/upgrader, `flac.blood` parser,
+`m4a.blood` ISO BMFF/iTunes `ilst` parser and chunk-offset-safe writer, `tags.blood` patch
 logic, `bloodtag_tests.blood` tests, `schemas/` JSON Schemas for the contract.

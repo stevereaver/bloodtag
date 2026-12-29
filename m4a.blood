@@ -1,0 +1,1005 @@
+namespace bloodtag
+
+const M4A_ATOM_MOOV: u64 = 0x6D6F6F76u64
+const M4A_ATOM_UDTA: u64 = 0x75647461u64
+const M4A_ATOM_META: u64 = 0x6D657461u64
+const M4A_ATOM_HDLR: u64 = 0x68646C72u64
+const M4A_ATOM_ILST: u64 = 0x696C7374u64
+const M4A_ATOM_DATA: u64 = 0x64617461u64
+const M4A_ATOM_TRAK: u64 = 0x7472616Bu64
+const M4A_ATOM_MDIA: u64 = 0x6D646961u64
+const M4A_ATOM_MINF: u64 = 0x6D696E66u64
+const M4A_ATOM_STBL: u64 = 0x7374626Cu64
+const M4A_ATOM_STCO: u64 = 0x7374636Fu64
+const M4A_ATOM_CO64: u64 = 0x636F3634u64
+const M4A_ATOM_MVHD: u64 = 0x6D766864u64
+const M4A_ATOM_FREE: u64 = 0x66726565u64
+const M4A_ATOM_MDAT: u64 = 0x6D646174u64
+const M4A_ATOM_FTYP: u64 = 0x66747970u64
+const M4A_ATOM_STSD: u64 = 0x73747364u64
+const M4A_ATOM_SINF: u64 = 0x73696E66u64
+const M4A_ATOM_DRMS: u64 = 0x64726D73u64
+const M4A_ATOM_DRMI: u64 = 0x64726D69u64
+
+const M4A_ITEM_NAM: u64 = 0xA96E616Du64
+const M4A_ITEM_ART: u64 = 0xA9415254u64
+const M4A_ITEM_ALB: u64 = 0xA9616C62u64
+const M4A_ITEM_AART: u64 = 0x61415254u64
+const M4A_ITEM_WRT: u64 = 0xA9777274u64
+const M4A_ITEM_CMT: u64 = 0xA9636D74u64
+const M4A_ITEM_GEN: u64 = 0xA967656Eu64
+const M4A_ITEM_GNRE: u64 = 0x676E7265u64
+const M4A_ITEM_TRKN: u64 = 0x74726B6Eu64
+const M4A_ITEM_DISK: u64 = 0x6469736Bu64
+const M4A_ITEM_DAY: u64 = 0xA9646179u64
+const M4A_ITEM_LYR: u64 = 0xA96C7972u64
+const M4A_ITEM_COVR: u64 = 0x636F7672u64
+
+/// One box in the metadata tree. `raw` is the exact original box bytes;
+/// children are populated for the small set of ISO BMFF containers needed by
+/// metadata rewriting and chunk-offset maintenance. Zero padding after the
+/// final child is kept in `trailing` so container reserialization does not
+/// silently drop alignment bytes.
+pub struct M4aBox {
+    pub typ: u64,
+    pub size: u64,
+    pub header_size: u64,
+    pub raw: Vec<u8>,
+    pub prefix: Vec<u8>,
+    pub children: Vec<M4aBox>,
+    pub trailing: Vec<u8>,
+    pub container: bool,
+}
+
+/// One top-level box location in the original file. Payload bytes are not
+/// copied here, so `mdat` remains a range reference into `M4aDoc.data`.
+pub struct M4aTopBox {
+    pub typ: u64,
+    pub start: u64,
+    pub size: u64,
+    pub header_size: u64,
+}
+
+/// One parsed `data` atom payload inside an ilst item.
+pub struct M4aDataAtom {
+    pub data_type: u64,
+    pub payload: Vec<u8>,
+}
+
+/// One ilst item. Unknown items are preserved through `raw` byte-for-byte.
+pub struct M4aItem {
+    pub typ: u64,
+    pub raw: Vec<u8>,
+    pub data: Vec<M4aDataAtom>,
+}
+
+/// Parsed M4A/MP4 metadata. `data` is either the complete file (set/discogs)
+/// or a positioned metadata-only representation containing ftyp and moov
+/// (get/validate/scan); parsing never copies `mdat` into the box tree.
+pub struct M4aDoc {
+    pub data: Vec<u8>,
+    pub top: Vec<M4aTopBox>,
+    pub moov: Option<M4aBox>,
+    pub items: Vec<M4aItem>,
+    pub duration_s: Option<f64>,
+    pub unsupported: Vec<str>,
+    pub warnings: Vec<str>,
+    pub drm: bool,
+}
+
+pub fn be64(d: [u8], at: u64) -> u64 {
+    (d[at].to_u64() << 56u64) + (d[at + 1u64].to_u64() << 48u64)
+        + (d[at + 2u64].to_u64() << 40u64) + (d[at + 3u64].to_u64() << 32u64)
+        + (d[at + 4u64].to_u64() << 24u64) + (d[at + 5u64].to_u64() << 16u64)
+        + (d[at + 6u64].to_u64() << 8u64) + d[at + 7u64].to_u64()
+}
+
+pub fn push_be64(mut w: std.bytes.Writer, v: u64) {
+    w.push_u8(((v >> 56u64) & 255u64).to_u8())
+    w.push_u8(((v >> 48u64) & 255u64).to_u8())
+    w.push_u8(((v >> 40u64) & 255u64).to_u8())
+    w.push_u8(((v >> 32u64) & 255u64).to_u8())
+    w.push_u8(((v >> 24u64) & 255u64).to_u8())
+    w.push_u8(((v >> 16u64) & 255u64).to_u8())
+    w.push_u8(((v >> 8u64) & 255u64).to_u8())
+    w.push_u8((v & 255u64).to_u8())
+}
+
+fn bytes4_eq(d: [u8], at: u64, a: u8, b: u8, c: u8, e: u8) -> bool {
+    at + 4u64 <= d.len() && d[at] == a && d[at + 1u64] == b && d[at + 2u64] == c && d[at + 3u64] == e
+}
+
+fn m4a_supported_brand(d: [u8], at: u64) -> bool {
+    bytes4_eq(d, at, 77u8, 52u8, 65u8, 32u8)
+        || bytes4_eq(d, at, 77u8, 52u8, 66u8, 32u8)
+        || bytes4_eq(d, at, 77u8, 52u8, 80u8, 32u8)
+        || bytes4_eq(d, at, 109u8, 112u8, 52u8, 50u8)
+        || bytes4_eq(d, at, 109u8, 112u8, 52u8, 49u8)
+        || bytes4_eq(d, at, 105u8, 115u8, 111u8, 109u8)
+        || bytes4_eq(d, at, 105u8, 115u8, 111u8, 50u8)
+        || bytes4_eq(d, at, 113u8, 116u8, 32u8, 32u8)
+}
+
+/// Detects ISO BMFF files with an audio/MP4 brand in the major or compatible
+/// brand list. Detection deliberately accepts M4P so parsing can return the
+/// required DRM-specific unsupported error.
+fn m4a_ftyp_header_size(data: [u8]) -> u64 {
+    if data.len() >= 4u64 && be32(data, 0u64) == 1u64 { 16u64 } else { 8u64 }
+}
+
+fn m4a_ftyp_brand_limit(data: [u8]) -> u64 {
+    if data.len() < 4u64 { return 0u64 }
+    let small_size: u64 = be32(data, 0u64)
+    let header_size: u64 = m4a_ftyp_header_size(data)
+    let declared: u64 = if small_size == 1u64 && data.len() >= 16u64 { be64(data, 8u64) } else { small_size }
+    let minimum: u64 = header_size + 8u64
+    let limit: u64 = if declared >= minimum && declared < data.len() { declared } else { data.len() }
+    if limit < 256u64 { limit } else { 256u64 }
+}
+
+fn m4a_brand_present(data: [u8], a: u8, b: u8, c: u8, e: u8) -> bool {
+    if data.len() < 12u64 || !bytes4_eq(data, 4u64, 102u8, 116u8, 121u8, 112u8) { return false }
+    let body_at: u64 = m4a_ftyp_header_size(data)
+    if bytes4_eq(data, body_at, a, b, c, e) { return true }
+    let limit: u64 = m4a_ftyp_brand_limit(data)
+    let pos: u64 = body_at + 8u64
+    while pos + 4u64 <= limit {
+        if bytes4_eq(data, pos, a, b, c, e) { return true }
+        pos += 4u64
+    }
+    false
+}
+
+pub fn m4a_probe(data: [u8]) -> bool {
+    if data.len() < 12u64 || !bytes4_eq(data, 4u64, 102u8, 116u8, 121u8, 112u8) { return false }
+    let body_at: u64 = m4a_ftyp_header_size(data)
+    if m4a_supported_brand(data, body_at) { return true }
+    let limit: u64 = m4a_ftyp_brand_limit(data)
+    let pos: u64 = body_at + 8u64
+    while pos + 4u64 <= limit {
+        if m4a_supported_brand(data, pos) { return true }
+        pos += 4u64
+    }
+    false
+}
+
+pub fn m4a_extension_path(path: str) -> bool {
+    std.text.lower(path).ends_with(".m4a")
+}
+
+fn m4a_is_container_type(typ: u64, parent: u64) -> bool {
+    typ == M4A_ATOM_MOOV || typ == M4A_ATOM_UDTA || typ == M4A_ATOM_META
+        || typ == M4A_ATOM_ILST || typ == M4A_ATOM_TRAK || typ == M4A_ATOM_MDIA
+        || typ == M4A_ATOM_MINF || typ == M4A_ATOM_STBL || parent == M4A_ATOM_ILST
+}
+
+fn m4a_trailing_zeros(d: [u8], at: u64, end: u64) -> bool {
+    for i in at..end {
+        if d[i] != 0u8 { return false }
+    }
+    true
+}
+
+fn parse_m4a_box_at(data: [u8], pos: u64, limit: u64, parent: u64, depth: u64) -> (M4aBox, u64) fails { AppError } {
+    if depth > 32u64 {
+        fail AppError { code: "malformed", message: "M4A box nesting is too deep" }
+    }
+    if pos + 8u64 > limit {
+        fail AppError { code: "malformed", message: "truncated M4A box header" }
+    }
+    let small_size: u64 = be32(data, pos)
+    let typ: u64 = be32(data, pos + 4u64)
+    let header_size: u64 = if small_size == 1u64 { 16u64 } else { 8u64 }
+    if pos + header_size > limit {
+        fail AppError { code: "malformed", message: "truncated M4A extended box header" }
+    }
+    let box_size: u64 = if small_size == 1u64 {
+        be64(data, pos + 8u64)
+    } else if small_size == 0u64 {
+        limit - pos
+    } else {
+        small_size
+    }
+    if box_size < header_size {
+        fail AppError { code: "malformed", message: "invalid M4A box size" }
+    }
+    if box_size > limit - pos {
+        fail AppError { code: "malformed", message: "M4A box exceeds parent" }
+    }
+    let end: u64 = pos + box_size
+    let raw: Vec<u8> = data[pos..end].to_vec()
+    let container: bool = m4a_is_container_type(typ, parent)
+    let prefix: Vec<u8> = []
+    let children: Vec<M4aBox> = []
+    let trailing: Vec<u8> = []
+    if container {
+        let body_at: u64 = pos + header_size
+        let child_at: u64 = body_at
+        if typ == M4A_ATOM_META {
+            if body_at + 4u64 > end {
+                fail AppError { code: "malformed", message: "truncated M4A meta fullbox header" }
+            }
+            prefix = data[body_at..body_at + 4u64].to_vec()
+            child_at = body_at + 4u64
+        }
+        let p: u64 = child_at
+        while p + 8u64 <= end {
+            let (child, next): (M4aBox, u64) = parse_m4a_box_at(data, p, end, typ, depth + 1u64)?
+            children.push(child)
+            p = next
+        }
+        if p != end {
+            if !m4a_trailing_zeros(data, p, end) {
+                fail AppError { code: "malformed", message: "trailing bytes in M4A container" }
+            }
+            trailing = data[p..end].to_vec()
+        }
+    }
+    (M4aBox { typ, size: box_size, header_size, raw, prefix, children, trailing, container }, end)
+}
+
+fn m4a_find_child(b: M4aBox, typ: u64) -> Option<M4aBox> {
+    for i in 0..b.children.len() {
+        if b.children[i].typ == typ { return .Some(b.children[i].clone()) }
+    }
+    .None
+}
+
+fn m4a_find_path(b: M4aBox, a: u64, c: u64) -> Option<M4aBox> {
+    match m4a_find_child(b, a) {
+        .Some(x) => m4a_find_child(x, c),
+        .None => .None,
+    }
+}
+
+fn m4a_ilst_box(moov: M4aBox) -> Option<M4aBox> {
+    match m4a_find_child(moov, M4A_ATOM_UDTA) {
+        .Some(udta) => {
+            match m4a_find_child(udta, M4A_ATOM_META) {
+                .Some(meta) => m4a_find_child(meta, M4A_ATOM_ILST),
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+fn m4a_bytes_contain(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 || haystack.len() < needle.len() { return false }
+    let last: u64 = haystack.len() - needle.len()
+    for i in 0..last + 1u64 {
+    
+        let same: bool = true
+        for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+fn m4a_parse_items(ilst: M4aBox) -> Vec<M4aItem> fails { AppError } {
+    let out: Vec<M4aItem> = []
+    for i in 0..ilst.children.len() {
+        let item = ilst.children[i].clone()
+        let atoms: Vec<M4aDataAtom> = []
+        for j in 0..item.children.len() {
+            let child = item.children[j].clone()
+            if child.typ != M4A_ATOM_DATA { continue }
+            let body_at: u64 = child.header_size
+            if child.raw.len() < body_at + 8u64 {
+                fail AppError { code: "malformed", message: "truncated M4A data atom" }
+            }
+            let dtype: u64 = be32(child.raw.view_of(), body_at)
+            atoms.push(M4aDataAtom { data_type: dtype, payload: child.raw[body_at + 8u64..child.raw.len()].to_vec() })
+        }
+        out.push(M4aItem { typ: item.typ, raw: item.raw.clone(), data: atoms })
+    }
+    out
+}
+
+fn m4a_canonical_item_type(typ: u64) -> bool {
+    typ == M4A_ITEM_NAM || typ == M4A_ITEM_ART || typ == M4A_ITEM_ALB || typ == M4A_ITEM_AART
+        || typ == M4A_ITEM_WRT || typ == M4A_ITEM_CMT || typ == M4A_ITEM_GEN || typ == M4A_ITEM_GNRE
+        || typ == M4A_ITEM_TRKN || typ == M4A_ITEM_DISK || typ == M4A_ITEM_DAY || typ == M4A_ITEM_LYR
+        || typ == M4A_ITEM_COVR
+}
+
+fn m4a_text_item_type(typ: u64) -> bool {
+    typ == M4A_ITEM_NAM || typ == M4A_ITEM_ART || typ == M4A_ITEM_ALB || typ == M4A_ITEM_AART
+        || typ == M4A_ITEM_WRT || typ == M4A_ITEM_CMT || typ == M4A_ITEM_GEN
+        || typ == M4A_ITEM_DAY || typ == M4A_ITEM_LYR
+}
+
+fn push_hex_digit(mut out: str, v: u64) {
+    if v < 10u64 {
+        out.push_char(std.text.Char(48u32 + v.to_u32()))
+    } else {
+        out.push_char(std.text.Char(87u32 + v.to_u32()))
+    }
+}
+
+fn push_hex_byte(mut out: str, v: u64) {
+    push_hex_digit(mut out, (v >> 4u64) & 15u64)
+    push_hex_digit(mut out, v & 15u64)
+}
+
+/// Human-readable ilst atom id for diagnostics. The 0xA9 byte used by iTunes
+/// atoms is rendered as the copyright sign; other non-printable bytes are hex escaped.
+pub fn m4a_atom_name(typ: u64) -> str {
+    let out: str = ""
+    for shift in [24u64, 16u64, 8u64, 0u64] {
+        let b: u64 = (typ >> shift) & 255u64
+        if b == 169u64 {
+            out.push_char(std.text.Char(169u32))
+        } else if b >= 32u64 && b <= 126u64 {
+            out.push_char(std.text.Char(b.to_u32()))
+        } else {
+            out.push("\\x")
+            push_hex_byte(mut out, b)
+        }
+    }
+    out
+}
+
+fn m4a_scan_unsupported(items: Vec<M4aItem>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let typ: u64 = items[i].typ
+        if !m4a_canonical_item_type(typ) {
+            let name: str = m4a_atom_name(typ)
+            if !out.contains(name.clone()) { out.push(name) }
+        }
+    }
+    out
+}
+
+fn m4a_box_type_at(data: [u8], pos: u64, limit: u64) -> (u64, u64, u64) {
+    if pos + 8u64 > limit { return (0u64, 0u64, 0u64) }
+    let small_size: u64 = be32(data, pos)
+    let typ: u64 = be32(data, pos + 4u64)
+    let header_size: u64 = if small_size == 1u64 { 16u64 } else { 8u64 }
+    if pos + header_size > limit { return (typ, 0u64, header_size) }
+    let box_size: u64 = if small_size == 1u64 {
+        be64(data, pos + 8u64)
+    } else if small_size == 0u64 {
+        limit - pos
+    } else {
+        small_size
+    }
+    if box_size < header_size || box_size > limit - pos { return (typ, 0u64, header_size) }
+    (typ, box_size, header_size)
+}
+
+fn m4a_scan_nested_drm(data: [u8], pos: u64, limit: u64, depth: u64) -> bool {
+    if depth > 8u64 { return false }
+    let p: u64 = pos
+    while p + 8u64 <= limit {
+        let (typ, box_size, header_size) = m4a_box_type_at(data, p, limit)
+        if box_size == 0u64 { return false }
+        if typ == M4A_ATOM_SINF || typ == M4A_ATOM_DRMS || typ == M4A_ATOM_DRMI { return true }
+        if (typ == M4A_ATOM_SINF || typ == 0x70726F74u64) && box_size > header_size {
+            if m4a_scan_nested_drm(data, p + header_size, p + box_size, depth + 1u64) { return true }
+        }
+        p += box_size
+    }
+    false
+}
+
+fn m4a_sample_entry_has_drm(data: [u8], pos: u64, size: u64, header_size: u64) -> bool {
+    let end: u64 = pos + size
+    let base: u64 = pos + header_size
+    if base + 10u64 > end { return false }
+    let version: u64 = be16(data, base + 8u64)
+    let nested0: u64 = base + 28u64
+    if nested0 < end && m4a_scan_nested_drm(data, nested0, end, 0u64) { return true }
+    if version == 1u64 {
+        let nested1: u64 = base + 44u64
+        if nested1 < end && m4a_scan_nested_drm(data, nested1, end, 0u64) { return true }
+    }
+    if version == 2u64 {
+        let nested2: u64 = base + 72u64
+        if nested2 < end && m4a_scan_nested_drm(data, nested2, end, 0u64) { return true }
+    }
+    false
+}
+
+fn m4a_stsd_has_drm(b: M4aBox) -> bool {
+    let body_at: u64 = b.header_size
+    if body_at + 8u64 > b.raw.len() { return false }
+    let pos: u64 = body_at + 8u64
+    let limit: u64 = b.raw.len()
+    while pos + 8u64 <= limit {
+        let (typ, box_size, header_size) = m4a_box_type_at(b.raw.view_of(), pos, limit)
+        if box_size == 0u64 { return false }
+        if typ == M4A_ATOM_DRMS || typ == M4A_ATOM_DRMI { return true }
+        if typ == M4A_ATOM_SINF { return true }
+        if m4a_sample_entry_has_drm(b.raw.view_of(), pos, box_size, header_size) { return true }
+        pos += box_size
+    }
+    false
+}
+
+fn m4a_tree_has_drm(b: M4aBox) -> bool {
+    if b.typ == M4A_ATOM_SINF || b.typ == M4A_ATOM_DRMS || b.typ == M4A_ATOM_DRMI { return true }
+    if b.typ == M4A_ATOM_STSD && m4a_stsd_has_drm(b) { return true }
+    for i in 0..b.children.len() {
+        if m4a_tree_has_drm(b.children[i].clone()) { return true }
+    }
+    false
+}
+
+fn m4a_mvhd_duration(moov: M4aBox) -> Option<f64> {
+    match m4a_find_child(moov, M4A_ATOM_MVHD) {
+        .Some(mvhd) => {
+            let at: u64 = mvhd.header_size
+            if mvhd.raw.len() < at + 20u64 { return .None }
+            let version: u64 = mvhd.raw[at].to_u64()
+            if version == 1u64 {
+                if mvhd.raw.len() < at + 32u64 { return .None }
+                let timescale: u64 = be32(mvhd.raw.view_of(), at + 20u64)
+                let duration: u64 = be64(mvhd.raw.view_of(), at + 24u64)
+                if timescale == 0u64 || duration == 0u64 { .None } else { .Some(duration.to_f64() / timescale.to_f64()) }
+            } else {
+                let timescale: u64 = be32(mvhd.raw.view_of(), at + 12u64)
+                let duration: u64 = be32(mvhd.raw.view_of(), at + 16u64)
+                if timescale == 0u64 || duration == 0u64 { .None } else { .Some(duration.to_f64() / timescale.to_f64()) }
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Parses the top-level ISO BMFF structure and the metadata-bearing moov tree.
+pub fn parse_m4a(move data: Vec<u8>) -> M4aDoc fails { AppError } {
+    if !bytes4_eq(data.view_of(), 4u64, 102u8, 116u8, 121u8, 112u8) {
+        fail AppError { code: "unsupported", message: "not an M4A/MP4 audio file" }
+    }
+    let top: Vec<M4aTopBox> = []
+    let moov: Option<M4aBox> = .None
+    let pos: u64 = 0u64
+    while pos + 8u64 <= data.len() {
+        let small_size: u64 = be32(data.view_of(), pos)
+        let typ: u64 = be32(data.view_of(), pos + 4u64)
+        let header_size: u64 = if small_size == 1u64 { 16u64 } else { 8u64 }
+        if pos + header_size > data.len() {
+            fail AppError { code: "malformed", message: "truncated M4A extended box header" }
+        }
+        let box_size: u64 = if small_size == 1u64 {
+            be64(data.view_of(), pos + 8u64)
+        } else if small_size == 0u64 {
+            data.len() - pos
+        } else {
+            small_size
+        }
+        if box_size < header_size || box_size > data.len() - pos {
+            fail AppError { code: "malformed", message: "invalid top-level M4A box size" }
+        }
+        top.push(M4aTopBox { typ, start: pos, size: box_size, header_size })
+        if typ == M4A_ATOM_MOOV && moov.is_none() {
+            let (box, used): (M4aBox, u64) = parse_m4a_box_at(data.view_of(), pos, pos + box_size, 0u64, 0u64)?
+            if used != pos + box_size {
+                fail AppError { code: "malformed", message: "M4A moov box size mismatch" }
+            }
+            moov = .Some(box)
+        }
+        pos += box_size
+    }
+    if pos != data.len() && !m4a_trailing_zeros(data.view_of(), pos, data.len()) {
+        fail AppError { code: "malformed", message: "trailing bytes after M4A boxes" }
+    }
+    let items: Vec<M4aItem> = []
+    let duration_s: Option<f64> = .None
+    let drm: bool = false
+    match moov.clone() {
+        .Some(m) => {
+            match m4a_ilst_box(m) {
+                .Some(ilst) => items = m4a_parse_items(ilst)?,
+                .None => (),
+            }
+            duration_s = m4a_mvhd_duration(m)
+            drm = m4a_tree_has_drm(m)
+        },
+        .None => (),
+    }
+    if m4a_brand_present(data.view_of(), 77u8, 52u8, 80u8, 32u8) { drm = true }
+    if drm {
+        fail AppError { code: "unsupported", message: "DRM-protected M4A/MP4 files are not supported" }
+    }
+    if moov.is_none() {
+        fail AppError { code: "malformed", message: "M4A file has no moov box" }
+    }
+    M4aDoc {
+        data,
+        top,
+        moov,
+        items,
+        duration_s,
+        unsupported: m4a_scan_unsupported(items),
+        warnings: [],
+        drm,
+    }
+}
+
+fn m4a_text_value(item: M4aItem) -> Option<str> fails { std.Malformed } {
+    let out: str = ""
+    let found: bool = false
+    for i in 0..item.data.len() {
+        if item.data[i].data_type != 1u64 { continue }
+        let text: str = std.text.from_utf8_slice(item.data[i].payload.view_of())?
+        if found && text.len() > 0u64 { out.push("; ") }
+        out.push(text)
+        found = true
+    }
+    if found { .Some(out) } else { .None }
+}
+
+fn m4a_pair_payload(payload: [u8]) -> (Option<u64>, Option<u64>) {
+    if payload.len() < 6u64 { return (.None, .None) }
+    let n: u64 = be16(payload, 2u64)
+    let t: u64 = be16(payload, 4u64)
+    (if n == 0u64 { .None } else { .Some(n) }, if t == 0u64 { .None } else { .Some(t) })
+}
+
+/// Extracts canonical metadata from parsed iTunes ilst atoms.
+pub fn canonical_from_m4a(doc: M4aDoc) -> Canonical fails { AppError, std.Malformed } {
+    let c: Canonical = std.Default.default()
+    for i in 0..doc.items.len() {
+        let item = doc.items[i].clone()
+        if item.typ == M4A_ITEM_TRKN || item.typ == M4A_ITEM_DISK {
+            if item.data.len() > 0u64 {
+                let (n, t) = m4a_pair_payload(item.data[0u64].payload.view_of())
+                if item.typ == M4A_ITEM_TRKN {
+                    c.track_number = n
+                    c.track_total = t
+                } else {
+                    c.disc_number = n
+                    c.disc_total = t
+                }
+            }
+        } else if item.typ == M4A_ITEM_GNRE {
+            if c.genre.is_none() && item.data.len() > 0u64 && item.data[0u64].payload.len() >= 2u64 {
+                let code: u64 = be16(item.data[0u64].payload.view_of(), 0u64)
+                if code > 0u64 && code <= 192u64 {
+                    c.genre = .Some(ID3_GENRES[code - 1u64].clone())
+                }
+            }
+        } else if item.typ == M4A_ITEM_COVR {
+            for j in 0..item.data.len() {
+                let d = item.data[j].clone()
+                if d.data_type == 13u64 || d.data_type == 14u64 {
+                    c.pictures.push(Picture {
+                        kind: 3u64,
+                        mime_type: if d.data_type == 13u64 { "image/jpeg" } else { "image/png" },
+                        description: "",
+                        data: d.payload,
+                        width: 0u64,
+                        height: 0u64,
+                        depth: 0u64,
+                        colors: 0u64,
+                    })
+                }
+            }
+        } else if m4a_text_item_type(item.typ) {
+            let value: Option<str> = m4a_text_value(item)?
+            match value {
+                .Some(v) => {
+                    if item.typ == M4A_ITEM_NAM { c.title = .Some(v) }
+                    else if item.typ == M4A_ITEM_ART { c.artist = .Some(v) }
+                    else if item.typ == M4A_ITEM_ALB { c.album = .Some(v) }
+                    else if item.typ == M4A_ITEM_AART { c.album_artist = .Some(v) }
+                    else if item.typ == M4A_ITEM_WRT { c.composer = .Some(v) }
+                    else if item.typ == M4A_ITEM_CMT { c.comment = .Some(v) }
+                    else if item.typ == M4A_ITEM_GEN { c.genre = .Some(v) }
+                    else if item.typ == M4A_ITEM_DAY { c.date = .Some(v) }
+                    else if item.typ == M4A_ITEM_LYR { c.lyrics = .Some(v) }
+                },
+                .None => (),
+            }
+        }
+    }
+    normalize_date_year(c)
+}
+
+/// Raw item summaries for every ilst atom, including unrecognized atoms.
+pub fn m4a_raw_items(doc: M4aDoc) -> Vec<RawItem> {
+    let out: Vec<RawItem> = []
+    for i in 0..doc.items.len() {
+        out.push(RawItem { id: m4a_atom_name(doc.items[i].typ), size: doc.items[i].raw.len() })
+    }
+    out
+}
+
+fn push_type(mut w: std.bytes.Writer, typ: u64) {
+    push_be32(mut w, typ)
+}
+
+fn push_box_header(mut w: std.bytes.Writer, typ: u64, body_len: u64) {
+    let total: u64 = body_len + 8u64
+    if total < 4294967295u64 {
+        push_be32(mut w, total)
+        push_type(mut w, typ)
+    } else {
+        push_be32(mut w, 1u64)
+        push_type(mut w, typ)
+        push_be64(mut w, body_len + 16u64)
+    }
+}
+
+fn m4a_box_bytes(typ: u64, body: Vec<u8>) -> Vec<u8> {
+    let w: std.bytes.Writer = std.bytes.Writer.with_capacity(body.len() + 16u64)
+    push_box_header(mut w, typ, body.len())
+    w.push_bytes(body)
+    w.into_vec()
+}
+
+fn m4a_data_box(data_type: u64, payload: Vec<u8>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push(0u8)
+    body.push(0u8)
+    body.push(0u8)
+    body.push(data_type.to_u8())
+    body.push(0u8)
+    body.push(0u8)
+    body.push(0u8)
+    body.push(0u8)
+    body.push_bytes(payload)
+    m4a_box_bytes(M4A_ATOM_DATA, body)
+}
+
+fn m4a_text_item(typ: u64, value: Option<str>) -> Option<Vec<u8>> {
+    match value {
+        .Some(v) => {
+            let body: Vec<u8> = m4a_data_box(1u64, std.bytes.of_str(v))
+            .Some(m4a_box_bytes(typ, body))
+        },
+        .None => .None,
+    }
+}
+
+fn m4a_pair_item(typ: u64, n: Option<u64>, total: Option<u64>) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push(0u8)
+    payload.push(0u8)
+    let nv: u64 = match n { .Some(v) => v, .None => 0u64 }
+    let tv: u64 = match total { .Some(v) => v, .None => 0u64 }
+    payload.push(((nv >> 8u64) & 255u64).to_u8())
+    payload.push((nv & 255u64).to_u8())
+    payload.push(((tv >> 8u64) & 255u64).to_u8())
+    payload.push((tv & 255u64).to_u8())
+    payload.push(0u8)
+    payload.push(0u8)
+    m4a_box_bytes(typ, m4a_data_box(0u64, payload))
+}
+
+fn m4a_cover_item(p: Picture) -> Option<Vec<u8>> fails { AppError } {
+    let data_type: u64 = if p.mime_type == "image/jpeg" {
+        13u64
+    } else if p.mime_type == "image/png" {
+        14u64
+    } else {
+        fail AppError { code: "unsupported", message: "M4A cover art must be JPEG or PNG" }
+    }
+    .Some(m4a_box_bytes(M4A_ITEM_COVR, m4a_data_box(data_type, p.data)))
+}
+
+fn push_optional_item(mut out: std.bytes.Bytes, item: Option<Vec<u8>>) {
+    match item {
+        .Some(bytes) => out.push_bytes(bytes),
+        .None => (),
+    }
+}
+
+fn m4a_validate_pair_range(v: Option<u64>, what: str) fails { AppError } {
+    match v {
+        .Some(n) => {
+            if n > 65535u64 {
+                let msg: str = "M4A "
+                msg.push(what)
+                msg.push(" exceeds 65535")
+                fail AppError { code: "unsupported", message: msg }
+            }
+        },
+        .None => (),
+    }
+}
+
+fn serialize_m4a_ilst_items(ilst: M4aBox, c: Canonical) -> Vec<u8> fails { AppError } {
+    m4a_validate_pair_range(c.track_number, "track number")?
+    m4a_validate_pair_range(c.track_total, "track total")?
+    m4a_validate_pair_range(c.disc_number, "disc number")?
+    m4a_validate_pair_range(c.disc_total, "disc total")?
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..ilst.children.len() {
+        let item = ilst.children[i].clone()
+        if !m4a_canonical_item_type(item.typ) {
+            body.push_bytes(item.raw)
+        }
+    }
+    push_optional_item(mut body, m4a_text_item(M4A_ITEM_NAM, c.title.clone()))
+    push_optional_item(mut body, m4a_text_item(M4A_ITEM_ART, c.artist.clone()))
+    push_optional_item(mut body, m4a_text_item(M4A_ITEM_ALB, c.album.clone()))
+    push_optional_item(mut body, m4a_text_item(M4A_ITEM_AART, c.album_artist.clone()))
+    push_optional_item(mut body, m4a_text_item(M4A_ITEM_WRT, c.composer.clone()))
+    push_optional_item(mut body, m4a_text_item(M4A_ITEM_CMT, c.comment.clone()))
+    push_optional_item(mut body, m4a_text_item(M4A_ITEM_GEN, c.genre.clone()))
+    if c.track_number.is_some() || c.track_total.is_some() {
+        body.push_bytes(m4a_pair_item(M4A_ITEM_TRKN, c.track_number, c.track_total))
+    }
+    if c.disc_number.is_some() || c.disc_total.is_some() {
+        body.push_bytes(m4a_pair_item(M4A_ITEM_DISK, c.disc_number, c.disc_total))
+    }
+    let date_value: Option<str> = if c.date.is_some() { c.date.clone() } else { c.year.clone() }
+    push_optional_item(mut body, m4a_text_item(M4A_ITEM_DAY, date_value))
+    push_optional_item(mut body, m4a_text_item(M4A_ITEM_LYR, c.lyrics.clone()))
+    for i in 0..c.pictures.len() {
+        push_optional_item(mut body, m4a_cover_item(c.pictures[i].clone())?)
+    }
+    std.bytes.Bytes.into_vec(move body)
+}
+
+fn m4a_make_ilst(c: Canonical) -> Vec<u8> fails { AppError } {
+    let empty: M4aBox = M4aBox { typ: M4A_ATOM_ILST, size: 8u64, header_size: 8u64, raw: [], prefix: [], children: [], trailing: [], container: true }
+    m4a_box_bytes(M4A_ATOM_ILST, serialize_m4a_ilst_items(empty, c)?)
+}
+
+fn m4a_make_hdlr() -> Vec<u8> {
+    let body: Vec<u8> = []
+    for _ in 0..8u64 { body.push(0u8) }
+    body.push_bytes(b"mdir")
+    body.push_bytes(b"appl")
+    for _ in 0..8u64 { body.push(0u8) }
+    body.push(0u8)
+    m4a_box_bytes(M4A_ATOM_HDLR, body)
+}
+
+fn m4a_make_meta(c: Canonical) -> Vec<u8> fails { AppError } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..4u64 { body.push_byte(0u8) }
+    body.push_bytes(m4a_make_hdlr())
+    body.push_bytes(m4a_make_ilst(c)?)
+    m4a_box_bytes(M4A_ATOM_META, std.bytes.Bytes.into_vec(move body))
+}
+
+fn m4a_make_udta(c: Canonical) -> Vec<u8> fails { AppError } {
+    m4a_box_bytes(M4A_ATOM_UDTA, m4a_make_meta(c)?)
+}
+
+fn m4a_add_offset(v: u64, delta: i64, max: u64) -> u64 fails { AppError } {
+    if delta >= 0i64 {
+        let d: u64 = delta.to_u64()
+        if d > max || v > max - d {
+            fail AppError { code: "unsupported", message: "M4A chunk offset overflow" }
+        }
+        v + d
+    } else {
+        let d: u64 = (0i64 - delta).to_u64()
+        if v < d {
+            fail AppError { code: "unsupported", message: "M4A chunk offset underflow" }
+        }
+        v - d
+    }
+}
+
+fn m4a_adjust_offsets(body: [u8], wide: bool, delta: i64) -> Vec<u8> fails { AppError } {
+    if body.len() < 8u64 {
+        fail AppError { code: "malformed", message: "truncated M4A chunk offset box" }
+    }
+    let count: u64 = be32(body, 4u64)
+    let width: u64 = if wide { 8u64 } else { 4u64 }
+    if count > (body.len() - 8u64) / width {
+        fail AppError { code: "malformed", message: "M4A chunk offset table exceeds box" }
+    }
+    let table_end: u64 = 8u64 + count * width
+    let out: Vec<u8> = body[0u64..8u64].to_vec()
+    for i in 0..count {
+        let at: u64 = 8u64 + i * width
+        if wide {
+            let v: u64 = be64(body, at)
+            let nv: u64 = m4a_add_offset(v, delta, 18446744073709551615u64)?
+            out.push(((nv >> 56u64) & 255u64).to_u8())
+            out.push(((nv >> 48u64) & 255u64).to_u8())
+            out.push(((nv >> 40u64) & 255u64).to_u8())
+            out.push(((nv >> 32u64) & 255u64).to_u8())
+            out.push(((nv >> 24u64) & 255u64).to_u8())
+            out.push(((nv >> 16u64) & 255u64).to_u8())
+            out.push(((nv >> 8u64) & 255u64).to_u8())
+            out.push((nv & 255u64).to_u8())
+        } else {
+            let v: u64 = be32(body, at)
+            let nv: u64 = m4a_add_offset(v, delta, 4294967295u64)?
+            out.push(((nv >> 24u64) & 255u64).to_u8())
+            out.push(((nv >> 16u64) & 255u64).to_u8())
+            out.push(((nv >> 8u64) & 255u64).to_u8())
+            out.push((nv & 255u64).to_u8())
+        }
+    }
+    if table_end < body.len() {
+        out.push_bytes(body[table_end..body.len()].to_vec())
+    }
+    out
+}
+
+fn m4a_child_present(b: M4aBox, typ: u64) -> bool {
+    for i in 0..b.children.len() {
+        if b.children[i].typ == typ { return true }
+    }
+    false
+}
+
+fn m4a_tree_contains(b: M4aBox, a: u64, c: u64) -> bool {
+    if b.typ == a || b.typ == c { return true }
+    for i in 0..b.children.len() {
+        if m4a_tree_contains(b.children[i].clone(), a, c) { return true }
+    }
+    false
+}
+
+fn serialize_m4a_box(b: M4aBox, c: Canonical, delta: i64) -> Vec<u8> fails { AppError } {
+    if b.typ == M4A_ATOM_ILST {
+        let items: Vec<u8> = serialize_m4a_ilst_items(b.clone(), c)?
+        items.push_bytes(b.trailing)
+        return m4a_box_bytes(M4A_ATOM_ILST, items)
+    }
+    if b.typ == M4A_ATOM_STCO || b.typ == M4A_ATOM_CO64 {
+        if delta == 0i64 {
+            return b.raw.clone()
+        }
+        let body_at: u64 = b.header_size
+        let body: Vec<u8> = b.raw[body_at..b.raw.len()].to_vec()
+        let adjusted: Vec<u8> = m4a_adjust_offsets(body.view_of(), b.typ == M4A_ATOM_CO64, delta)?
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.raw.len())
+        out.push_bytes(b.raw[0u64..body_at].to_vec())
+        out.push_bytes(adjusted)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if !b.container {
+        return b.raw.clone()
+    }
+    if (b.typ == M4A_ATOM_TRAK || b.typ == M4A_ATOM_MDIA || b.typ == M4A_ATOM_MINF || b.typ == M4A_ATOM_STBL)
+        && (delta == 0i64 || !m4a_tree_contains(b.clone(), M4A_ATOM_STCO, M4A_ATOM_CO64)) {
+        return b.raw.clone()
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_bytes(b.prefix)
+    let has_udta: bool = m4a_child_present(b, M4A_ATOM_UDTA)
+    let has_meta: bool = m4a_child_present(b, M4A_ATOM_META)
+    let has_hdlr: bool = m4a_child_present(b, M4A_ATOM_HDLR)
+    let has_ilst: bool = m4a_child_present(b, M4A_ATOM_ILST)
+    if b.typ == M4A_ATOM_META && !has_hdlr {
+        body.push_bytes(m4a_make_hdlr())
+    }
+    for i in 0..b.children.len() {
+        body.push_bytes(serialize_m4a_box(b.children[i].clone(), c, delta)?)
+    }
+    if b.typ == M4A_ATOM_META && !has_ilst {
+        body.push_bytes(m4a_make_ilst(c)?)
+    }
+    if b.typ == M4A_ATOM_UDTA && !has_meta {
+        body.push_bytes(m4a_make_meta(c)?)
+    }
+    if b.typ == M4A_ATOM_MOOV && !has_udta {
+        body.push_bytes(m4a_make_udta(c)?)
+    }
+    body.push_bytes(b.trailing)
+    m4a_box_bytes(b.typ, std.bytes.Bytes.into_vec(move body))
+}
+
+fn top_end(t: M4aTopBox) -> u64 {
+    t.start + t.size
+}
+
+fn m4a_make_free(total_size: u64) -> Vec<u8> fails { AppError } {
+    if total_size < 8u64 || total_size >= 4294967295u64 {
+        fail AppError { code: "unsupported", message: "cannot resize M4A free padding" }
+    }
+    let out: Vec<u8> = []
+    out.push(((total_size >> 24u64) & 255u64).to_u8())
+    out.push(((total_size >> 16u64) & 255u64).to_u8())
+    out.push(((total_size >> 8u64) & 255u64).to_u8())
+    out.push((total_size & 255u64).to_u8())
+    out.push_bytes(b"free")
+    while out.len() < total_size { out.push(0u8) }
+    out
+}
+
+/// Serializes a complete M4A file. Unrelated top-level boxes, including mdat,
+/// are copied from the original byte ranges. When a faststart moov changes the
+/// mdat offset, every stco/co64 entry in the rewritten moov is shifted by the
+/// same signed delta.
+pub fn serialize_m4a(doc: M4aDoc, c: Canonical) -> Vec<u8> fails { AppError } {
+    if doc.moov.is_none() {
+        fail AppError { code: "malformed", message: "M4A file has no moov box" }
+    }
+    let moov_box: M4aBox = match doc.moov.clone() {
+        .Some(m) => m,
+        .None => fail AppError { code: "malformed", message: "M4A file has no moov box" },
+    }
+    let first_moov: Vec<u8> = serialize_m4a_box(moov_box.clone(), c, 0i64)?
+    let moov_index: Option<u64> = .None
+    let mdat_index: Option<u64> = .None
+    for i in 0..doc.top.len() {
+        if doc.top[i].typ == M4A_ATOM_MOOV && moov_index.is_none() { moov_index = .Some(i) }
+        if doc.top[i].typ == M4A_ATOM_MDAT && mdat_index.is_none() { mdat_index = .Some(i) }
+    }
+    if moov_index.is_none() {
+        fail AppError { code: "malformed", message: "M4A file has no moov box" }
+    }
+    let mi: u64 = match moov_index { .Some(v) => v, .None => 0u64 }
+    let moov_top = doc.top[mi].clone()
+    let old_len: u64 = moov_top.size
+    let delta: i64 = first_moov.len().to_i64() - old_len.to_i64()
+    let moov_before_mdat: bool = match mdat_index {
+        .Some(di) => moov_top.start < doc.top[di].start,
+        .None => false,
+    }
+    let absorb_free: bool = false
+    let free_index: Option<u64> = .None
+    let new_free_size: u64 = 0u64
+    if moov_before_mdat && delta != 0i64 && mi + 1u64 < doc.top.len() {
+        let fi: u64 = mi + 1u64
+        let free = doc.top[fi].clone()
+        if free.typ == M4A_ATOM_FREE && free.start == top_end(moov_top) {
+            if delta > 0i64 {
+                let d: u64 = delta.to_u64()
+                if free.size >= d + 8u64 {
+                    new_free_size = free.size - d
+                    absorb_free = true
+                    free_index = .Some(fi)
+                } else if free.size == d {
+                    new_free_size = 0u64
+                    absorb_free = true
+                    free_index = .Some(fi)
+                }
+            } else {
+                let d: u64 = (0i64 - delta).to_u64()
+                if free.size + d < 4294967295u64 {
+                    new_free_size = free.size + d
+                    absorb_free = true
+                    free_index = .Some(fi)
+                }
+            }
+        }
+    }
+    let shift_delta: i64 = if moov_before_mdat && !absorb_free { delta } else { 0i64 }
+    let final_moov: Vec<u8> = if shift_delta == 0i64 {
+        first_moov
+    } else {
+        serialize_m4a_box(moov_box, c, shift_delta)?
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(doc.data.len() + 4096u64)
+    let cursor: u64 = 0u64
+    for ti in 0..doc.top.len() {
+        let t = doc.top[ti].clone()
+        if t.start > cursor {
+            out.push_bytes(doc.data[cursor..t.start].to_vec())
+        }
+        let is_moov: bool = ti == mi
+        let is_free: bool = match free_index {
+            .Some(fi) => absorb_free && ti == fi,
+            .None => false,
+        }
+        if is_moov {
+            out.push_bytes(final_moov.clone())
+        } else if is_free {
+            if new_free_size > 0u64 {
+                out.push_bytes(m4a_make_free(new_free_size)?)
+            }
+        } else {
+            out.push_bytes(doc.data[t.start..top_end(t)].to_vec())
+        }
+        cursor = top_end(t)
+    }
+    if cursor < doc.data.len() {
+        out.push_bytes(doc.data[cursor..doc.data.len()].to_vec())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Exact audio duration in seconds from moov/mvhd, when present.
+pub fn m4a_duration_seconds(doc: M4aDoc) -> Option<f64> {
+    doc.duration_s
+}

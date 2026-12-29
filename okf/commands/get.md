@@ -23,12 +23,15 @@ with `command: "get"`. The response includes:
   surfaced as canonical years.
 - `pictures` — picture metadata only (kind, mime_type, description, dimensions);
   image bytes are never emitted.
-- `raw` — summary of raw ID3 frames or FLAC blocks (`id`/`size` pairs).
+- `raw` — summary of raw ID3 frames, FLAC blocks, or M4A iTunes `ilst` atoms (`id`/`size` pairs).
 - `unsupported` — frames/fields that were recognized but not mapped.
 - `warnings` — non-fatal parse/consistency notes.
-- `format`, `version`, `id3v1` -- detected container details. MP3 version may
-  be `"2.2"`, `"2.3"`, or `"2.4"`; ID3v2.2 canonical frames are exposed through
-  their modern field/frame equivalents.
+- `format`, `version`, `id3v1` -- detected container details. `format` is
+  `"mp3"`, `"flac"`, or `"m4a"`. MP3 version may be `"2.2"`, `"2.3"`, or
+  `"2.4"`; M4A and FLAC report `version: null` and `id3v1: null`. ID3v2.2
+  canonical frames are exposed through their modern field/frame equivalents.
+  M4A duration is read from `moov`/`mvhd` for Discogs scoring, while read-only
+  inspection skips `mdat` by file offset.
 
 Never modifies the file. Use it to inspect state before a `set` or `discogs`
 run; [validate](validate.md) is the same parse framed as a preflight check.

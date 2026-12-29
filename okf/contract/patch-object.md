@@ -35,7 +35,8 @@ Canonical fields, all optional:
 - **Unknown fields are rejected** with `invalid_json` (exit 2).
 - **`pictures` replaces the whole list.** Each entry needs an `image/*`
   `mime_type`, exactly one of `data_base64` or `path`, and optional `type`
-  (0–255, default 3) and `description`.
+  (0–255, default 3) and `description`. M4A `covr` accepts only JPEG/PNG; picture descriptions and
+  non-front-cover types cannot be represented and are normalized away.
 - `date`/`year` consistency is automatic; do not try to keep them in sync
   manually. Invalid or zero placeholder years are dropped during normalization
   rather than written in a form that cannot roundtrip.

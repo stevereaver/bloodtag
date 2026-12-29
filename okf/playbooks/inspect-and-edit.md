@@ -39,6 +39,9 @@ sources:
   with a warning rather than emitted corruptly.
 - ID3v2 unsynchronisation is decoded (tag-level on v2.2/v2.3, per-frame on
   v2.4) and rewrites emit clean non-unsynchronised v2.4.
+- M4A `mdat` audio and unknown `ilst` atoms are preserved; faststart rewrites
+  resize adjacent free padding or adjust every `stco`/`co64` chunk offset by
+  the exact audio displacement. DRM-protected M4A is rejected.
 - Rejected rather than rewritten: ID3v2 extended headers,
-  compressed/encrypted/grouped frames. Non-MP3/FLAC inputs error `unsupported`.
+  compressed/encrypted/grouped frames. Non-MP3/FLAC/M4A inputs error `unsupported`.
 - Output MP3 tags normalize to ID3v2.4 UTF-8 (including v2.2/v2.3 upgrades).

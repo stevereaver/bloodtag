@@ -93,7 +93,7 @@ fn join_sibling_path(parent: str, name: str) -> str {
 
 fn audio_sibling_filename(name: str) -> bool {
     let low: str = std.text.lower(std.text.trim(name))
-    low.ends_with(".mp3") || low.ends_with(".flac")
+    low.ends_with(".mp3") || low.ends_with(".flac") || low.ends_with(".m4a")
 }
 
 fn sibling_underscores_to_spaces(s: str) -> str {
@@ -525,7 +525,7 @@ pub fn infer_sibling_hint_with_index(path: str, seed: Canonical, mut index: Sibl
 
 /// Infers a missing artist from tagged sibling files whose filenames derive the
 /// same normalized base title. Directory entries are filtered by filename first;
-/// only matching `.mp3`/`.flac` candidates are opened for metadata inspection.
+/// only matching `.mp3`/`.flac`/`.m4a` candidates are opened for metadata inspection.
 pub fn infer_sibling_hint(path: str, seed: Canonical) -> SiblingHintOutcome needs { std.sys.Fs } {
     let empty: SiblingIndex = SiblingIndex { entries: [], warnings: [], pending_dirs: [], indexed: true }
     infer_sibling_hint_with_index(path, seed, mut empty)

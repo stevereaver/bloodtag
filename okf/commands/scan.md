@@ -15,16 +15,17 @@ bloodtag scan DIR [--no-recursive] [--all-audio] [--missing-only]
 
 # Behavior
 
-Recursively inventories `.mp3` and `.flac` files by default, using the same
+Recursively inventories `.mp3`, `.flac`, and `.m4a` files by default, using the same
 positioned metadata reader as `get`/`validate`. Directory traversal skips
 `$RECYCLE.BIN`, `System Volume Information`, `found.000`, and `.git`
 case-insensitively. Large audio files are not rejected merely because total
 file size exceeds 512 MiB; only metadata bytes read are bounded (at most 64 MiB).
 
 - `--no-recursive` scans only immediate children of `DIR`.
-- `--all-audio` also includes `.m4a`, `.wav`, `.aif`, `.aiff`, `.wma`, `.ogg`,
+- `--all-audio` also includes `.wav`, `.aif`, `.aiff`, `.wma`, `.ogg`,
   `.opus`, and `.aac` candidates. They are reported as unsupported-container
-  rows/errors rather than silently omitted.
+  rows/errors rather than silently omitted. `.m4a` is supported and scanned by
+  default.
 - `--missing-only` writes `--csv`/`--jsonl` rows only for successfully parsed
   files missing artist, title, year, or genre. `Other`, `Unknown`, `None`,
   empty, and URL/domain spam genres count as missing. Summary counters still

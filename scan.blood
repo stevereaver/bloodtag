@@ -44,15 +44,15 @@ fn scan_extension(name: str) -> str {
 
 fn scan_audio_candidate(name: str, all_audio: bool) -> bool {
     let ext: str = scan_extension(name)
-    if ext == "mp3" || ext == "flac" { return true }
+    if ext == "mp3" || ext == "flac" || ext == "m4a" { return true }
     if !all_audio { return false }
-    ext == "m4a" || ext == "wav" || ext == "aif" || ext == "aiff" || ext == "wma"
+    ext == "wav" || ext == "aif" || ext == "aiff" || ext == "wma"
         || ext == "ogg" || ext == "opus" || ext == "aac"
 }
 
 fn scan_supported_container(name: str) -> bool {
     let ext: str = scan_extension(name)
-    ext == "mp3" || ext == "flac"
+    ext == "mp3" || ext == "flac" || ext == "m4a"
 }
 
 fn scan_limit_reached(paths: Vec<str>, limit: Option<u64>) -> bool {
