@@ -216,6 +216,9 @@ pub struct BatchManifest {
     pub sibling_hints: Option<bool> = .None,
     /// Extra roots searched recursively for tagged sibling files after the target's own directory.
     pub sibling_dirs: Vec<str> = [],
+    /// Pre-built `bloodtag scan --jsonl` library inventories searched after sibling_dirs.
+    /// Loading any index enables sibling hints by default; items may still override them.
+    pub sibling_index: Vec<str> = [],
     /// Default last-resort filename hint parsing for Discogs operations; items may override it.
     pub filename_hints: Option<bool> = .None,
     pub discogs: Option<DiscogsOpts> = .None,

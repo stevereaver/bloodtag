@@ -27,6 +27,13 @@ pub struct SiblingIndexEntry {
     pub path: str,
     pub name: str,
     pub info: SiblingNameInfo,
+    /// Tag metadata captured in a pre-built scan JSONL index. Directory-tier
+    /// entries leave these empty and are still opened only after a filename hit.
+    pub tag_artist: str = "",
+    pub tag_album_artist: str = "",
+    pub tag_title: str = "",
+    pub tag_base_norm: str = "",
+    pub from_index_file: bool = false,
 }
 
 /// Recursive filename-only index of extra sibling search roots. Tag bytes are
@@ -34,9 +41,27 @@ pub struct SiblingIndexEntry {
 /// title matches the target.
 pub struct SiblingIndex {
     pub entries: Vec<SiblingIndexEntry>,
+    /// Entries loaded from `bloodtag scan --jsonl` files. These are a lower
+    /// tier than recursive `--sibling-dir` entries and are never opened as audio.
+    pub index_entries: Vec<SiblingIndexEntry> = [],
     pub warnings: Vec<str>,
     pub pending_dirs: Vec<str>,
+    pub pending_index_files: Vec<str> = [],
     pub indexed: bool,
+}
+
+@derive(std.Json)
+struct SiblingIndexFieldsIn {
+    artist: Option<str> = .None,
+    album_artist: Option<str> = .None,
+    title: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct SiblingIndexLineIn {
+    ok: Option<bool> = .None,
+    file: Option<str> = .None,
+    fields: Option<SiblingIndexFieldsIn> = .None,
 }
 
 /// A cautious artist/title hint parsed from the target filename itself.
@@ -529,10 +554,10 @@ fn sibling_artist_from_title(tagged_title: str, target_base_norm: str) -> str {
     artist
 }
 
-fn read_sibling_tags(path: str) -> (str, str) needs { std.sys.Fs } fails { AppError } {
+fn read_sibling_tags(path: str) -> (str, str, str) needs { std.sys.Fs } fails { AppError } {
     let data: Vec<u8> = fs_read_tag_metadata(path)?
     let info: TagOk = inspect_bytes(path, data, "get")?
-    (std.text.trim(opt_str(info.fields.artist)), std.text.trim(opt_str(info.fields.title)))
+    (std.text.trim(opt_str(info.fields.artist)), std.text.trim(opt_str(info.fields.album_artist)), std.text.trim(opt_str(info.fields.title)))
 }
 
 fn join_sibling_artists(names: Vec<str>) -> str {
@@ -554,25 +579,29 @@ fn sibling_scan_new() -> SiblingScan {
     SiblingScan { keys: [], artists: [], sources: [] }
 }
 
-/// Reads tags for one filename-matched candidate and adds its normalized artist
-/// to the consensus scan. All safety guards are applied here so same-directory
-/// and external-directory candidates behave identically.
-fn sibling_scan_candidate(mut scan: SiblingScan, target: SiblingNameInfo, cpath: str, source_name: str) needs { std.sys.Fs } {
+fn sibling_valid_artist_tag(value: str) -> bool {
+    let v: str = std.text.trim(value)
+    v.len > 0u64 && !placeholder_artist_value(v)
+}
+
+/// Adds one candidate's already-extracted tag metadata to the consensus scan.
+/// Artist preference is track artist, then a non-compilation album artist,
+/// then an explicit `Artist - Title` embedded in the sibling title. The same
+/// target-filename cover guard and normalized consensus rules apply regardless
+/// of whether the tags came from disk or a scan JSONL index.
+fn sibling_scan_tagged_candidate(mut scan: SiblingScan, target: SiblingNameInfo, tagged_artist: str, tagged_album_artist: str, tagged_title: str, source_name: str) {
+    let candidate_artist: str = ""
+    if sibling_valid_artist_tag(tagged_artist.clone()) {
+        candidate_artist = std.text.trim(tagged_artist.clone())
+    } else if sibling_valid_artist_tag(tagged_album_artist.clone()) {
+        candidate_artist = std.text.trim(tagged_album_artist.clone())
+    } else {
+        candidate_artist = sibling_artist_from_title(tagged_title, target.base_norm.clone())
+    }
+    if candidate_artist.len == 0u64 || placeholder_artist_value(candidate_artist.clone()) { return }
     // Cover-song guard: an explicit artist in the target filename wins over
     // any disagreeing sibling tag, so covers cannot lend the original artist
     // to the target.
-    let (tagged_artist, tagged_title): (str, str) = try {
-        read_sibling_tags(cpath.clone())?
-    } catch {
-        _ => ("", ""),
-    }
-    let tagged_empty: bool = tagged_artist.len == 0u64 || placeholder_artist_value(tagged_artist.clone())
-    let candidate_artist: str = if tagged_empty {
-        sibling_artist_from_title(tagged_title, target.base_norm.clone())
-    } else {
-        tagged_artist.clone()
-    }
-    if candidate_artist.len == 0u64 || placeholder_artist_value(candidate_artist.clone()) { return }
     if !sibling_artist_compatible(target.artist.clone(), candidate_artist.clone()) { return }
     let key: str = norm_artist(candidate_artist.clone())
     if key.len == 0u64 { return }
@@ -583,7 +612,19 @@ fn sibling_scan_candidate(mut scan: SiblingScan, target: SiblingNameInfo, cpath:
     }
 }
 
-fn sibling_finish_scan(target: SiblingNameInfo, scan: SiblingScan, move warnings: Vec<str>) -> SiblingHintOutcome {
+/// Reads tags for one filename-matched candidate and adds its normalized artist
+/// to the consensus scan. All safety guards are applied here so same-directory
+/// and external-directory candidates behave identically.
+fn sibling_scan_candidate(mut scan: SiblingScan, target: SiblingNameInfo, cpath: str, source_name: str) needs { std.sys.Fs } {
+    let (tagged_artist, tagged_album_artist, tagged_title): (str, str, str) = try {
+        read_sibling_tags(cpath.clone())?
+    } catch {
+        _ => ("", "", ""),
+    }
+    sibling_scan_tagged_candidate(mut scan, target, tagged_artist, tagged_album_artist, tagged_title, source_name)
+}
+
+fn sibling_finish_scan(target: SiblingNameInfo, scan: SiblingScan, move warnings: Vec<str>, index_source: bool) -> SiblingHintOutcome {
     if scan.keys.len() == 0u64 {
         return sibling_no_hint(warnings)
     }
@@ -601,7 +642,11 @@ fn sibling_finish_scan(target: SiblingNameInfo, scan: SiblingScan, move warnings
     }
     let msg: str = "sibling_hint: inferred artist '"
     msg.push(hint.artist.clone())
-    msg.push("' from '")
+    if index_source {
+        msg.push("' from index '")
+    } else {
+        msg.push("' from '")
+    }
     msg.push(hint.source_file.clone())
     msg.push("'")
     warnings.push(msg)
@@ -610,6 +655,105 @@ fn sibling_finish_scan(target: SiblingNameInfo, scan: SiblingScan, move warnings
 
 fn sibling_path_key(path: str) -> str {
     std.text.lower(path.replace("\\", "/"))
+}
+
+/// Normalized base title represented by a scan-index title tag. When the tag
+/// itself is an `Artist - Title` composite, only the title side forms the base;
+/// the artist side is handled separately by the candidate-artist fallback.
+fn sibling_index_title_base_norm(tagged_title: str) -> str {
+    let cleaned: str = discogs_clean_title(tagged_title)
+    if cleaned.len == 0u64 || generic_track_title(cleaned.clone()) { return "" }
+    let use_title: str = cleaned.clone()
+    let (embedded_artist, right): (str, str) = split_filename_artist(cleaned)
+    if sibling_title_artist_safe(embedded_artist.clone()) && right.len > 0u64 {
+        use_title = right.clone()
+    }
+    let base: str = discogs_base_title(use_title)
+    if base.len == 0u64 || generic_track_title(base.clone()) { return "" }
+    norm_track(base)
+}
+
+fn sibling_index_skip_line(line: str) -> bool {
+    std.text.trim(line).len == 0u64
+}
+
+/// Loads one `bloodtag scan --jsonl` inventory as tag-only sibling evidence.
+/// Audio files named by the inventory are never opened; malformed rows are
+/// skipped with one non-fatal warning so a huge library scan remains useful.
+fn load_sibling_index_file(path: str, mut entries: Vec<SiblingIndexEntry>, mut warnings: Vec<str>) needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    match text_opt {
+        .Some(text) => {
+            let malformed: u64 = 0u64
+            for raw_line in text.split("\n") {
+                let line: str = std.text.trim(raw_line)
+                if sibling_index_skip_line(line.clone()) { continue }
+                let parsed: Option<SiblingIndexLineIn> = try {
+                    .Some(std.json.decode<SiblingIndexLineIn>(line.clone())?)
+                } catch {
+                    _ => .None,
+                }
+                match parsed {
+                    .Some(row) => {
+                        if row.ok != .Some(true) { continue }
+                        let file: str = std.text.trim(opt_str(row.file))
+                        if file.len == 0u64 {
+                            malformed += 1u64
+                            continue
+                        }
+                        let tag_artist: str = ""
+                        let tag_album_artist: str = ""
+                        let tag_title: str = ""
+                        match row.fields {
+                            .Some(f) => {
+                                tag_artist = std.text.trim(opt_str(f.artist))
+                                tag_album_artist = std.text.trim(opt_str(f.album_artist))
+                                tag_title = std.text.trim(opt_str(f.title))
+                            },
+                            .None => (),
+                        }
+                        let name: str = path_file_name(file.clone())
+                        let info: SiblingNameInfo = sibling_parse_filename(name.clone())
+                        let tag_base_norm: str = if tag_title.len > 0u64 && !generic_track_title(tag_title.clone()) {
+                            sibling_index_title_base_norm(tag_title.clone())
+                        } else {
+                            ""
+                        }
+                        if info.base_norm.len == 0u64 && tag_base_norm.len == 0u64 { continue }
+                        entries.push(SiblingIndexEntry {
+                            path: file,
+                            name,
+                            info,
+                            tag_artist,
+                            tag_album_artist,
+                            tag_title,
+                            tag_base_norm,
+                            from_index_file: true,
+                        })
+                    },
+                    .None => malformed += 1u64,
+                }
+            }
+            if malformed > 0u64 {
+                let msg: str = "sibling_hint: index '"
+                msg.push(path.clone())
+                msg.push("' has ")
+                std.text.push_u64(mut msg, malformed)
+                msg.push(" malformed line(s); skipped")
+                warnings.push(msg)
+            }
+        },
+        .None => {
+            let msg: str = "sibling_hint: cannot read sibling index '"
+            msg.push(path.clone())
+            msg.push("'; skipped")
+            warnings.push(msg)
+        },
+    }
 }
 
 fn build_sibling_index_dir(dir: str, mut entries: Vec<SiblingIndexEntry>, mut warnings: Vec<str>, depth: u64) needs { std.sys.Fs } {
@@ -656,11 +800,15 @@ pub fn build_sibling_index(dirs: Vec<str>) -> SiblingIndex needs { std.sys.Fs } 
     SiblingIndex { entries, warnings, pending_dirs: [], indexed: true }
 }
 
-/// An external-root index whose recursive walk is deferred until Tier 1 first
-/// misses. Batch keeps this value across operations, so the walk happens at
-/// most once per batch run rather than once per operation.
+/// An external-root index whose recursive walk and scan-JSONL reads are deferred
+/// until Tier 1 first misses. Batch keeps this value across operations, so both
+/// kinds of indexing happen at most once per batch run rather than once per operation.
+pub fn lazy_sibling_index_with_files(dirs: Vec<str>, index_files: Vec<str>) -> SiblingIndex {
+    SiblingIndex { entries: [], warnings: [], pending_dirs: dirs.clone(), pending_index_files: index_files.clone(), indexed: false }
+}
+
 pub fn lazy_sibling_index(dirs: Vec<str>) -> SiblingIndex {
-    SiblingIndex { entries: [], warnings: [], pending_dirs: dirs.clone(), indexed: false }
+    lazy_sibling_index_with_files(dirs, [])
 }
 
 fn ensure_sibling_index(mut index: SiblingIndex) needs { std.sys.Fs } {
@@ -671,6 +819,13 @@ fn ensure_sibling_index(mut index: SiblingIndex) needs { std.sys.Fs } {
         let dir: str = std.text.trim(dirs[i].clone())
         if dir.len == 0u64 { continue }
         build_sibling_index_dir(dir, mut index.entries, mut index.warnings, 0u64)
+    }
+    let index_files: Vec<str> = index.pending_index_files.clone()
+    index.pending_index_files = []
+    for i in 0..index_files.len() {
+        let file: str = std.text.trim(index_files[i].clone())
+        if file.len == 0u64 { continue }
+        load_sibling_index_file(file, mut index.index_entries, mut index.warnings)
     }
     index.indexed = true
 }
@@ -720,26 +875,49 @@ fn sibling_scan_tier1(path: str, seed: Canonical) -> SiblingTier1 needs { std.sy
     SiblingTier1 { target, scan, warnings, specific: true }
 }
 
-/// Scans the recursive external index. It is filename-first just like Tier 1:
-/// only entries whose cached normalized filename base matches the target are
-/// opened through the fast metadata reader.
+fn sibling_entry_base_matches(entry: SiblingIndexEntry, target: SiblingNameInfo) -> bool {
+    entry.info.base_norm == target.base_norm || (entry.tag_base_norm.len > 0u64 && entry.tag_base_norm == target.base_norm)
+}
+
+fn sibling_scan_index_entry(mut scan: SiblingScan, target: SiblingNameInfo, entry: SiblingIndexEntry) needs { std.sys.Fs } {
+    if entry.from_index_file {
+        sibling_scan_tagged_candidate(mut scan, target, entry.tag_artist, entry.tag_album_artist, entry.tag_title, entry.path)
+    } else {
+        sibling_scan_candidate(mut scan, target, entry.path.clone(), entry.path.clone())
+    }
+}
+
+/// Scans external evidence in tier order: recursive `--sibling-dir` filenames
+/// first (opening only base-title matches), then scan-JSONL metadata entries
+/// (never opening the indexed audio files). A conflict or consensus in an
+/// earlier tier stops the lookup before a lower tier can override it.
 fn infer_sibling_external(path: str, target: SiblingNameInfo, mut index: SiblingIndex, move warnings: Vec<str>) -> SiblingHintOutcome needs { std.sys.Fs } {
     ensure_sibling_index(mut index)
     for wi in 0..index.warnings.len() {
         if !warnings.contains(index.warnings[wi].clone()) { warnings.push(index.warnings[wi].clone()) }
     }
-    if index.entries.len() == 0u64 {
+    if index.entries.len() == 0u64 && index.index_entries.len() == 0u64 {
         return sibling_no_hint(move warnings)
     }
     let target_key: str = sibling_path_key(path)
-    let scan: SiblingScan = sibling_scan_new()
+    let dir_scan: SiblingScan = sibling_scan_new()
     for i in 0..index.entries.len() {
         let entry = index.entries[i]
-        if entry.info.base_norm != target.base_norm { continue }
+        if !sibling_entry_base_matches(entry.clone(), target.clone()) { continue }
         if sibling_path_key(entry.path.clone()) == target_key { continue }
-        sibling_scan_candidate(mut scan, target.clone(), entry.path.clone(), entry.path.clone())
+        sibling_scan_index_entry(mut dir_scan, target.clone(), entry.clone())
     }
-    sibling_finish_scan(target, scan, move warnings)
+    if dir_scan.keys.len() > 0u64 {
+        return sibling_finish_scan(target, dir_scan, move warnings, false)
+    }
+    let file_scan: SiblingScan = sibling_scan_new()
+    for i in 0..index.index_entries.len() {
+        let entry = index.index_entries[i]
+        if !sibling_entry_base_matches(entry.clone(), target.clone()) { continue }
+        if sibling_path_key(entry.path.clone()) == target_key { continue }
+        sibling_scan_index_entry(mut file_scan, target.clone(), entry.clone())
+    }
+    sibling_finish_scan(target, file_scan, move warnings, true)
 }
 
 /// Infers a missing artist using a pre-built recursive external-directory
@@ -751,7 +929,7 @@ pub fn infer_sibling_hint_with_index(path: str, seed: Canonical, mut index: Sibl
         return sibling_no_hint(move tier.warnings)
     }
     if tier.scan.keys.len() > 0u64 {
-        return sibling_finish_scan(tier.target, tier.scan, move tier.warnings)
+        return sibling_finish_scan(tier.target, tier.scan, move tier.warnings, false)
     }
     infer_sibling_external(path, tier.target, mut index, move tier.warnings)
 }

@@ -142,6 +142,10 @@ pub struct DgLookupOpts {
     /// Last-resort filename title (including mix descriptor); lower priority
     /// than sibling evidence and all audio recognizers.
     pub filename_title: str = "",
+    /// True when the raw filename/title carries strong DJ metadata (BPM+Camelot
+    /// prefix or a mix/edit descriptor), allowing one Electronic-biased search
+    /// pass for an otherwise artist-less lookup.
+    pub dj_electronic_bias: bool = false,
 }
 
 /// Result of a Discogs lookup: the release, the matched track, the patch of
@@ -459,6 +463,30 @@ fn strip_leading_dj_prefixes(s: str) -> str {
         cur = std.text.trim(cur[n..cur.len].clone())
     }
     cur
+}
+
+fn dj_mix_descriptor_text(s: str) -> bool {
+    let t: str = std.text.lower(s)
+    let needles: Vec<str> = [
+        "unknown mix", "club mix", "extended mix", "dub mix", "remix",
+        "original mix", "radio edit", "vocal mix", "instrumental mix",
+    ]
+    for i in 0..needles.len() {
+        if t.contains(needles[i].clone()) { return true }
+    }
+    false
+}
+
+fn dj_bpm_key_text(s: str) -> bool {
+    bpm_camelot_prefix_len(std.text.trim(strip_audio_extension(s))) > 0u64
+}
+
+/// Strong DJ/electronic provenance signal in a raw title or filename: either a
+/// leading BPM + Camelot-key prefix or an explicit club mix/edit/remix descriptor.
+/// This is detection only; it does not alter the stored metadata.
+pub fn dj_metadata_signal(title: str, filename: str) -> bool {
+    dj_bpm_key_text(title.clone()) || dj_bpm_key_text(filename.clone())
+        || dj_mix_descriptor_text(title) || dj_mix_descriptor_text(filename)
 }
 
 fn strip_audio_extension(s: str) -> str {
@@ -2398,12 +2426,24 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
     }
     let query: DgQuery = DgQuery { artist, album, title }
     let cands: Vec<DgCand> = []
+    let electronic_bias_used: bool = false
     if pin.is_some() {
         let id: u64 = match pin { .Some(v) => v, .None => 0u64 }
         let rel: DgRelease = dg_get_release(mut gate, token, id)?
         cands.push(eval_release(rel, query, file_s))
     } else {
-        cands = dg_discover_releases(mut gate, token, query, file_s, recognizer_query_verified, filters)?
+        let use_electronic_bias: bool = opts.dj_electronic_bias && query.artist.len == 0u64 && filters.genre.len == 0u64
+        if use_electronic_bias {
+            let biased_filters: DgSearchFilters = filters.clone()
+            biased_filters.genre = "Electronic"
+            cands = dg_discover_releases(mut gate, token, query.clone(), file_s, recognizer_query_verified, biased_filters)?
+            electronic_bias_used = true
+            if cands.len() == 0u64 {
+                cands = dg_discover_releases(mut gate, token, query.clone(), file_s, recognizer_query_verified, filters)?
+            }
+        } else {
+            cands = dg_discover_releases(mut gate, token, query.clone(), file_s, recognizer_query_verified, filters)?
+        }
     }
     if cands.len() == 0u64 {
         // Discogs found nothing: fall back to recognizer metadata first, then
@@ -2416,6 +2456,7 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
                 let verified: bool = conf >= 80.0 && r.artist.len > 0u64 && r.title.len > 0u64
                 let (patch, filled): (Patch, Vec<str>) = recognizer_build_patch(c, r)
                 let warnings: Vec<str> = []
+                if electronic_bias_used { warnings.push("discogs: biased artist-less search to genre 'Electronic' based on DJ metadata") }
                 warnings.push("discogs: no matching release; using recognizer metadata")
                 return DgLookup {
                     release: dg_release_empty(),
@@ -2440,6 +2481,7 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
                 let lvl: str = if conf >= 70.0 { "high" } else if conf >= 40.0 { "medium" } else { "low" }
                 let verified: bool = !a.conflicting && a.score >= a.min_score && a.artist.len > 0u64 && a.title.len > 0u64
                 let warnings: Vec<str> = []
+                if electronic_bias_used { warnings.push("discogs: biased artist-less search to genre 'Electronic' based on DJ metadata") }
                 if a.conflicting {
                     if a.conflict_warning.len > 0u64 { warnings.push(a.conflict_warning.clone()) }
                     else { warnings.push("acoustid: conflicting recordings on fingerprint; capping confidence to low") }
@@ -2535,8 +2577,14 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
         best.score
     }
     let final_score0: u64 = if cap_generic_title && boosted_score > 39u64 { 39u64 } else { boosted_score }
-    let final_score: u64 = if cap_conflict && final_score0 > 39u64 { 39u64 } else { final_score0 }
+    let final_score1: u64 = if cap_conflict && final_score0 > 39u64 { 39u64 } else { final_score0 }
+    let cap_artistless: bool = source == "discogs" && query.artist.len == 0u64
+    let final_score: u64 = if cap_artistless && final_score1 > 39u64 { 39u64 } else { final_score1 }
     let warnings: Vec<str> = []
+    if electronic_bias_used { warnings.push("discogs: biased artist-less search to genre 'Electronic' based on DJ metadata") }
+    if cap_artistless {
+        warnings.push("title-only Discogs lookup without artist evidence; capping confidence to low")
+    }
     if cap_generic_title {
         warnings.push("generic placeholder track title without artist; capping Discogs confidence to low")
     }

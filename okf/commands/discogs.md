@@ -11,7 +11,7 @@ generated: { by: devin/swe-2-flash, at: "2026-12-27T07:35:00Z" }
 ```
 bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
                      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]
-                     [--recognizer-cmd CMD] [--sibling-hints] [--sibling-dir DIR]
+                     [--recognizer-cmd CMD] [--sibling-hints] [--sibling-dir DIR] [--sibling-index JSONL]
                      [--filename-hints] [--discogs-genre GENRE] [--discogs-style STYLE] [--discogs-year YEAR]
                      [--dry-run] [--force] [--no-backup]
 ```
@@ -116,6 +116,19 @@ extraction guards apply across directories; external successes name the full
 sibling path in the warning. Batch manifests use top-level `sibling_dirs` and
 build that recursive filename index once per batch run.
 
+Repeatable `--sibling-index JSONL` also implies `--sibling-hints` and loads a
+pre-built `bloodtag scan --jsonl` inventory as tier 3 after sibling directories.
+Batch manifests use top-level `sibling_index`; either form enables sibling hints
+by default and is loaded lazily once per command/batch run. Each non-empty JSONL
+row must be a scan success row (`ok: true`) with `file` and optional
+`fields.artist`/`fields.album_artist`/`fields.title`; empty lines and scan error
+rows are skipped, while unreadable files or malformed lines produce non-fatal
+warnings. Both the indexed filename and non-generic title tag contribute base
+title evidence. Artist evidence prefers a non-placeholder track artist, then a
+non-compilation album artist, then an embedded `Artist - Title` title tag. The
+indexed audio files are never opened, the target path itself is skipped, and the
+same consensus/cover-song guards apply; audit warnings use `from index '...'`.
+
 # Filename hints
 
 `--filename-hints` is off by default and is strictly lower priority than real
@@ -147,6 +160,14 @@ are useful for genre-specific crates and ambiguous common titles. When omitted,
 search behavior is unchanged; `year` is passed through to Discogs as supplied
 (for example `1992`, or `1990-1995` when supported by the API).
 
+If the query is still artist-less after tags, AcoustID, recognizer evidence,
+sibling hints, and filename hints, and no explicit genre filter was supplied,
+strong DJ metadata in the raw title/filename (a leading BPM+Camelot prefix or a
+club/extended/dub/remix/edit descriptor) first biases the search to
+`genre=Electronic`. The unfiltered ladder runs only when that Electronic pass
+returns zero candidates. Use is reported as
+`discogs: biased artist-less search to genre 'Electronic' based on DJ metadata`.
+
 # Release pinning
 
 `--release-id ID` (or `"discogs_release_id"` on a batch item) skips
@@ -169,7 +190,11 @@ non-conflicting `source: "acoustid"` artist/title hit has the same exemption;
 it reports `discogs: no matching release; using acoustid metadata` instead of
 becoming unsafe merely because Discogs has no release. Generic rip
 titles are capped to low confidence when there is no artist or real AcoustID
-title behind them. `--dry-run` always returns the full match, candidates, and
+title behind them. Independently, any unpinned `source: "discogs"` lookup whose
+query still has no artist evidence is capped to low (<=39) with
+`title-only Discogs lookup without artist evidence; capping confidence to low`,
+so title-only common-title matches are reviewed instead of silently stamped with
+a random artist. `--dry-run` always returns the full match, candidates, and
 warnings for inspection.
 
 # AcoustID preflight

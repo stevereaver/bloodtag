@@ -620,7 +620,9 @@ test "dg_lookup ranks release containing the track over an older miss" {
         assert lookup.patch.album == .Some("Wish You Were Here")
         assert lookup.patch.artist == .Some("Pink Floyd")
         assert lookup.candidates.len() == 2u64
-        assert lookup.confidence_level != "low"
+        assert lookup.confidence_level == "low"
+        assert lookup.confidence <= 39.0
+        assert lookup.warnings.contains("title-only Discogs lookup without artist evidence; capping confidence to low")
     }
 }
 
@@ -1707,7 +1709,8 @@ test "dg_lookup caps a generic track title without artist or AcoustID" {
         let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
         assert lookup.confidence_level == "low"
         assert lookup.confidence <= 39.0
-        assert lookup.warnings.len() == 1u64
+        assert lookup.warnings.contains("generic placeholder track title without artist; capping Discogs confidence to low")
+        assert lookup.warnings.contains("title-only Discogs lookup without artist evidence; capping confidence to low")
         assert discogs_unsafe(lookup, "Track 18")
     }
 }
@@ -1951,13 +1954,15 @@ test "sibling hint needed treats unknown artist as placeholder" {
 }
 
 test "batch manifest decodes filename hints and sibling dirs" {
-    let body: str = "{\"operations\":[{\"file\":\"a.mp3\",\"patch\":{},\"discogs\":true,\"filename_hints\":false}],\"filename_hints\":true,\"sibling_dirs\":[\"reference\",\"C:/music library\"]}"
+    let body: str = "{\"operations\":[{\"file\":\"a.mp3\",\"patch\":{},\"discogs\":true,\"filename_hints\":false}],\"filename_hints\":true,\"sibling_dirs\":[\"reference\",\"C:/music library\"],\"sibling_index\":[\"E:/music/scan.jsonl\"]}"
     let m: BatchManifest = std.json.decode<BatchManifest>(body)?
     assert m.filename_hints == .Some(true)
     assert m.operations[0].filename_hints == .Some(false)
     assert m.sibling_dirs.len() == 2u64
     assert m.sibling_dirs[0] == "reference"
     assert m.sibling_dirs[1] == "C:/music library"
+    assert m.sibling_index.len() == 1u64
+    assert m.sibling_index[0] == "E:/music/scan.jsonl"
 }
 
 test "filename hint parses DJ filenames and skips noisy generic names" {
@@ -2137,6 +2142,106 @@ fn scan_frame_body(id: str, body: Vec<u8>) -> Vec<u8> {
     out.push(0u8)
     out.push_bytes(body)
     out
+}
+
+
+test "scan jsonl sibling index infers artist without opening indexed audio" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/150 - 3a - i feel good (unknown mix).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        let lines: Vec<str> = []
+        lines.push("{\"ok\":true,\"command\":\"scan\",\"file\":\"E:/library/01 unrelated filename.mp3\",\"fields\":{\"artist\":\"Praga Khan\",\"album_artist\":\"Various Artists\",\"title\":\"I Feel Good (Original Mix)\"}}")
+        lines.push("{\"ok\":true,\"command\":\"scan\",\"file\":\"E:/library/Praga Khan - I Feel Good (Club Mix).mp3\",\"fields\":{\"artist\":\"Praga Khan\",\"album_artist\":\"Praga Khan\",\"title\":\"I Feel Good (Club Mix)\"}}")
+        lines.push("{\"ok\":true,\"command\":\"scan\",\"file\":\"/music/150 - 3a - i feel good (unknown mix).mp3\",\"fields\":{\"artist\":\"Wrong Artist\",\"title\":\"I Feel Good\"}}")
+        lines.push("{\"ok\":false,\"file\":\"E:/library/corrupt.mp3\",\"error\":{\"code\":\"unsupported\",\"message\":\"bad\"}}")
+        std.sys.Fs.write("/scan.jsonl", std.bytes.of_str(std.text.join(lines, "\n")))?
+        let files: Vec<str> = []
+        files.push("/scan.jsonl")
+        let index: SiblingIndex = lazy_sibling_index_with_files([], files)
+        let outcome: SiblingHintOutcome = infer_sibling_hint_with_index(target, std.Default.default(), mut index)
+        assert outcome.hint.is_some()
+        match outcome.hint {
+            .Some(h) => {
+                assert h.artist == "Praga Khan"
+                assert h.title == "i feel good"
+                assert h.source_file.contains("E:/library/")
+            },
+            .None => assert false,
+        }
+        let warned: bool = false
+        for i in 0..outcome.warnings.len() {
+            if outcome.warnings[i].contains("sibling_hint: inferred artist 'Praga Khan' from index 'E:/library/") { warned = true }
+        }
+        assert warned
+    }
+}
+
+test "scan jsonl sibling index conflicts only on exact base titles" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/150 - 3a - i feel good (unknown mix).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        let lines: Vec<str> = []
+        lines.push("{\"ok\":true,\"file\":\"E:/library/a.mp3\",\"fields\":{\"artist\":\"Praga Khan\",\"title\":\"I Feel Good\"}}")
+        lines.push("{\"ok\":true,\"file\":\"E:/library/b.mp3\",\"fields\":{\"artist\":\"James Brown\",\"title\":\"I Got You (I Feel Good)\"}}")
+        std.sys.Fs.write("/scan-ok.jsonl", std.bytes.of_str(std.text.join(lines, "\n")))?
+        let files_ok: Vec<str> = []
+        files_ok.push("/scan-ok.jsonl")
+        let out_ok: SiblingHintOutcome = infer_sibling_hint_with_index(target.clone(), std.Default.default(), mut lazy_sibling_index_with_files([], files_ok))
+        assert out_ok.hint.is_some()
+        match out_ok.hint {
+            .Some(h) => assert h.artist == "Praga Khan",
+            .None => assert false,
+        }
+
+        lines.push("{\"ok\":true,\"file\":\"E:/library/c.mp3\",\"fields\":{\"artist\":\"Al Green\",\"title\":\"I Feel Good\"}}")
+        std.sys.Fs.write("/scan-conflict.jsonl", std.bytes.of_str(std.text.join(lines, "\n")))?
+        let files_conflict: Vec<str> = []
+        files_conflict.push("/scan-conflict.jsonl")
+        let out_conflict: SiblingHintOutcome = infer_sibling_hint_with_index(target, std.Default.default(), mut lazy_sibling_index_with_files([], files_conflict))
+        assert out_conflict.hint.is_none()
+        let conflicted: bool = false
+        for i in 0..out_conflict.warnings.len() {
+            if out_conflict.warnings[i].contains("conflicting sibling artists") { conflicted = true }
+        }
+        assert conflicted
+    }
+}
+
+test "scan jsonl sibling index uses embedded title artist and warns for malformed input" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/150 - 3a - i feel good (unknown mix).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        let lines: Vec<str> = []
+        lines.push("not json")
+        lines.push("{\"ok\":true,\"file\":\"E:/library/no-tags-here.mp3\",\"fields\":{\"artist\":\"\",\"album_artist\":\"Various Artists\",\"title\":\"Praga Khan - I Feel Good (Club Mix)\"}}")
+        std.sys.Fs.write("/scan-malformed.jsonl", std.bytes.of_str(std.text.join(lines, "\n")))?
+        let files: Vec<str> = []
+        files.push("/scan-malformed.jsonl")
+        let outcome: SiblingHintOutcome = infer_sibling_hint_with_index(target.clone(), std.Default.default(), mut lazy_sibling_index_with_files([], files))
+        assert outcome.hint.is_some()
+        match outcome.hint {
+            .Some(h) => assert h.artist == "Praga Khan",
+            .None => assert false,
+        }
+        let malformed_warning: bool = false
+        for i in 0..outcome.warnings.len() {
+            if outcome.warnings[i].contains("malformed line(s)") { malformed_warning = true }
+        }
+        assert malformed_warning
+
+        let missing_files: Vec<str> = []
+        missing_files.push("/does-not-exist.jsonl")
+        let missing: SiblingHintOutcome = infer_sibling_hint_with_index(target, std.Default.default(), mut lazy_sibling_index_with_files([], missing_files))
+        assert missing.hint.is_none()
+        let missing_warning: bool = false
+        for i in 0..missing.warnings.len() {
+            if missing.warnings[i].contains("cannot read sibling index '/does-not-exist.jsonl'") { missing_warning = true }
+        }
+        assert missing_warning
+    }
 }
 
 fn scan_complete_mp3_fixture(title: str, artist: str, genre: str, year: str, comment: str) -> Vec<u8> {
@@ -3487,7 +3592,7 @@ test "cmd discogs and batch share filename-hint resolution parity" {
         http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Parity+Artist&track=Parity+Song" }, 200, "{\"results\":[{\"id\":601,\"type\":\"release\",\"title\":\"Parity Artist - Parity Song\",\"year\":\"1994\"}]}")
         http.ClientStubCtrl.on_get("/releases/601", 200, "{\"id\":601,\"title\":\"Parity Song\",\"artists\":[{\"name\":\"Parity Artist\"}],\"released\":\"1994-01-01\",\"tracklist\":[{\"position\":\"A\",\"title\":\"Parity Song (Club Mix)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/601\"}")
 
-        let cli_rc: u8 = cmd_discogs(cli_file, .Some("token"), 0u64, true, false, true, .None, false, .None, .None, 0.8, .None, false, [], true, "", "", "")
+        let cli_rc: u8 = cmd_discogs(cli_file, .Some("token"), 0u64, true, false, true, .None, false, .None, .None, 0.8, .None, false, [], [], true, "", "", "")
         assert cli_rc == 0u8
         let cli_out: str = std.sys.Stdio.Capture.stdout_text()?
         assert cli_out.contains("\"release_id\":601")
@@ -3645,7 +3750,7 @@ test "cmd discogs and batch skip recognizer for trusted tag filename identity" {
         http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Swanky+Tunes&track=Full+House" }, 200, "{\"results\":[{\"id\":701,\"type\":\"release\",\"title\":\"Swanky Tunes - Full House\",\"year\":\"2014\"}]}")
         http.ClientStubCtrl.on_get("/releases/701", 200, "{\"id\":701,\"title\":\"Full House\",\"artists\":[{\"name\":\"Swanky Tunes\"}],\"released\":\"2014-01-01\",\"genres\":[\"Electronic\"],\"styles\":[\"House\"],\"tracklist\":[{\"position\":\"1\",\"title\":\"Full House (Original Mix)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"File\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/701\"}")
 
-        let cli_rc: u8 = cmd_discogs(cli_file, .Some("token"), 0u64, true, false, true, .None, false, .None, .None, 0.8, .Some("fake-recognizer"), false, [], false, "", "", "")
+        let cli_rc: u8 = cmd_discogs(cli_file, .Some("token"), 0u64, true, false, true, .None, false, .None, .None, 0.8, .Some("fake-recognizer"), false, [], [], false, "", "", "")
         assert cli_rc == 0u8
         let cli_out: str = std.sys.Stdio.Capture.stdout_text()?
         assert cli_out.contains("\"release_id\":701")
@@ -3735,7 +3840,7 @@ test "cmd discogs and batch share separatorless filename verification parity" {
         http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&q=TILT+I+DREAM" }, 200, "{\"results\":[{\"id\":801,\"type\":\"release\",\"title\":\"Tilt - I Dream\",\"year\":\"1995\"}]}")
         http.ClientStubCtrl.on_get("/releases/801", 200, "{\"id\":801,\"title\":\"I Dream\",\"artists\":[{\"name\":\"Tilt\"}],\"released\":\"1995-01-01\",\"genres\":[\"Electronic\"],\"styles\":[\"House\"],\"tracklist\":[{\"position\":\"1\",\"title\":\"I Dream\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/801\"}")
 
-        let cli_rc: u8 = cmd_discogs(cli_file, .Some("token"), 0u64, true, false, true, .None, false, .None, .None, 0.8, .None, false, [], true, "", "", "")
+        let cli_rc: u8 = cmd_discogs(cli_file, .Some("token"), 0u64, true, false, true, .None, false, .None, .None, 0.8, .None, false, [], [], true, "", "", "")
         assert cli_rc == 0u8
         let cli_out: str = std.sys.Stdio.Capture.stdout_text()?
         assert cli_out.contains("\"release_id\":801")
@@ -4034,7 +4139,7 @@ test "cmd discogs and batch share structured filename fallback parity" {
         std.sys.Fs.write(batch_file.clone(), untagged_mp3_fixture())?
         dg_stub_empty_ladder("Pino D'angelo", "Evelonpapa Evelonmama")
 
-        let cli_rc: u8 = cmd_discogs(cli_file, .Some("token"), 0u64, true, false, true, .None, false, .None, .None, 0.8, .None, false, [], true, "", "", "")
+        let cli_rc: u8 = cmd_discogs(cli_file, .Some("token"), 0u64, true, false, true, .None, false, .None, .None, 0.8, .None, false, [], [], true, "", "", "")
         assert cli_rc == 0u8
         let cli_out: str = std.sys.Stdio.Capture.stdout_text()?
         assert cli_out.contains("\"source\":\"filename\"")
@@ -4048,5 +4153,96 @@ test "cmd discogs and batch share structured filename fallback parity" {
         let batch_out: str = std.sys.Stdio.Capture.stdout_text()?
         assert batch_out.contains("\"source\":\"filename\"")
         assert batch_out.contains("discogs: no matching release; using structured filename artist/title")
+    }
+}
+
+test "dj metadata signals detect BPM Camelot prefixes and mix descriptors" {
+    assert dj_metadata_signal("150 - 3A - i feel good (unknown mix)", "")
+    assert dj_metadata_signal("", "130 5A TILT I DREAM.mp3")
+    assert dj_metadata_signal("", "some file (club mix).mp3")
+    assert dj_metadata_signal("", "some file (extended mix).mp3")
+    assert dj_metadata_signal("", "some file (dub mix).mp3")
+    assert dj_metadata_signal("", "some file (remix).mp3")
+    assert dj_metadata_signal("", "some file (original mix).mp3")
+    assert dj_metadata_signal("", "some file (radio edit).mp3")
+    assert dj_metadata_signal("", "some file (vocal mix).mp3")
+    assert dj_metadata_signal("", "some file (instrumental mix).mp3")
+    assert !dj_metadata_signal("I Feel Good", "01 I Feel Good.mp3")
+}
+
+test "artistless DJ lookup biases electronic then caps confidence low" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&track=i+feel+good&genre=Electronic" }, 200, "{\"results\":[{\"id\":1351010,\"type\":\"release\",\"title\":\"Praga Khan - I Feel Good\",\"year\":\"1992\"}]}")
+        http.ClientStubCtrl.on_get("/releases/1351010", 200, "{\"id\":1351010,\"title\":\"I Feel Good\",\"artists\":[{\"name\":\"Praga Khan\"}],\"released\":\"1992-01-01\",\"genres\":[\"Electronic\"],\"styles\":[\"Breakbeat\",\"Techno\",\"Euro House\"],\"tracklist\":[{\"position\":\"A1\",\"title\":\"I Feel Good\",\"type_\":\"track\",\"duration\":\"4:10\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/1351010\"}")
+        let c: Canonical = std.Default.default()
+        c.title = .Some("150 - 3A - i feel good (unknown mix)")
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .Some(249.7), release_id: .None, aid: .None, dj_electronic_bias: true }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 1351010u64
+        assert lookup.hit.is_some()
+        assert lookup.confidence <= 39.0
+        assert lookup.confidence_level == "low"
+        assert lookup.warnings.contains("discogs: biased artist-less search to genre 'Electronic' based on DJ metadata")
+        assert lookup.warnings.contains("title-only Discogs lookup without artist evidence; capping confidence to low")
+        assert discogs_unsafe(lookup, "i feel good")
+    }
+}
+
+test "artistless DJ electronic bias falls back to unfiltered only when empty" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&track=i+feel+good&genre=Electronic" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&release_title=i+feel+good&genre=Electronic" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&q=i+feel+good+unknown+mix&genre=Electronic" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&q=i+feel+good&genre=Electronic" }, 200, "{\"results\":[]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&track=i+feel+good" }, 200, "{\"results\":[{\"id\":78,\"type\":\"release\",\"title\":\"Al Green - I Feel Good\",\"year\":\"1978\"}]}")
+        http.ClientStubCtrl.on_get("/releases/78", 200, "{\"id\":78,\"title\":\"I Feel Good\",\"artists\":[{\"name\":\"Al Green\"}],\"released\":\"1978-01-01\",\"genres\":[\"Funk / Soul\"],\"styles\":[\"Soul\"],\"tracklist\":[{\"position\":\"1\",\"title\":\"I Feel Good\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/78\"}")
+        let c: Canonical = std.Default.default()
+        c.title = .Some("150 - 3A - i feel good (unknown mix)")
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None, dj_electronic_bias: true }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 78u64
+        assert lookup.confidence <= 39.0
+        assert lookup.confidence_level == "low"
+        assert lookup.warnings.contains("discogs: biased artist-less search to genre 'Electronic' based on DJ metadata")
+    }
+}
+
+test "cmd discogs and batch share scan jsonl sibling index parity" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/cli")?
+        std.sys.Fs.make_dir_all("/batch")?
+        let cli_file: str = "/cli/150 - 3a - i feel good (unknown mix).mp3"
+        let batch_file: str = "/batch/150 - 3a - i feel good (unknown mix).mp3"
+        std.sys.Fs.write(cli_file.clone(), untagged_mp3_fixture())?
+        std.sys.Fs.write(batch_file.clone(), untagged_mp3_fixture())?
+        let lines: Vec<str> = []
+        lines.push("{\"ok\":true,\"command\":\"scan\",\"file\":\"E:/library/01 unrelated filename.mp3\",\"fields\":{\"artist\":\"Praga Khan\",\"album_artist\":\"Various Artists\",\"title\":\"I Feel Good (Original Mix)\"}}")
+        lines.push("{\"ok\":true,\"command\":\"scan\",\"file\":\"E:/library/no-tags-here.mp3\",\"fields\":{\"artist\":\"\",\"album_artist\":\"Various Artists\",\"title\":\"Praga Khan - I Feel Good (Club Mix)\"}}")
+        std.sys.Fs.write("/scan.jsonl", std.bytes.of_str(std.text.join(lines, "\n")))?
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Praga+Khan&track=i+feel+good" }, 200, "{\"results\":[{\"id\":1351010,\"type\":\"release\",\"title\":\"Praga Khan - I Feel Good\",\"year\":\"1992\"}]}")
+        http.ClientStubCtrl.on_get("/releases/1351010", 200, "{\"id\":1351010,\"title\":\"I Feel Good\",\"artists\":[{\"name\":\"Praga Khan\"}],\"released\":\"1992-01-01\",\"genres\":[\"Electronic\"],\"styles\":[\"Breakbeat\",\"Techno\",\"Euro House\"],\"tracklist\":[{\"position\":\"A1\",\"title\":\"I Feel Good\",\"type_\":\"track\",\"duration\":\"4:10\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/1351010\"}")
+
+        let index_args: Vec<str> = []
+        index_args.push("/scan.jsonl")
+        let cli_rc: u8 = cmd_discogs(cli_file, .Some("token"), 0u64, true, false, true, .None, false, .None, .None, 0.8, .None, false, [], index_args, true, "", "", "")
+        assert cli_rc == 0u8
+        let cli_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert cli_out.contains("sibling_hint: inferred artist 'Praga Khan' from index 'E:/library/")
+        assert cli_out.contains("\"release_id\":1351010")
+        assert cli_out.contains("\"confidence_level\":\"high\"")
+        assert cli_out.contains("\"artist\":\"Praga Khan\"")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let manifest: str = "{\"dry_run\":true,\"sibling_index\":[\"/scan.jsonl\"],\"discogs\":{\"token\":\"token\",\"interval_ms\":0},\"operations\":[{\"file\":\"/batch/150 - 3a - i feel good (unknown mix).mp3\",\"patch\":{},\"discogs\":true}]}"
+        std.sys.Fs.write("/batch/manifest.json", std.bytes.of_str(manifest))?
+        let batch_rc: u8 = cmd_batch("/batch/manifest.json")
+        assert batch_rc == 0u8
+        let batch_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert batch_out.contains("sibling_hint: inferred artist 'Praga Khan' from index 'E:/library/")
+        assert batch_out.contains("\"release_id\":1351010")
+        assert batch_out.contains("\"confidence_level\":\"high\"")
+        assert batch_out.contains("\"artist\":\"Praga Khan\"")
     }
 }

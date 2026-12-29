@@ -32,6 +32,7 @@ sources:
   "no_backup": false,
   "sibling_hints": false,
   "sibling_dirs": ["reference-library"],
+  "sibling_index": ["E:/music/library-scan.jsonl"],
   "filename_hints": false,
   "discogs": { "token": "...", "interval_ms": 1100,
                "genre": "Electronic", "style": "Techno", "year": "1992" },
@@ -55,6 +56,9 @@ sources:
   base title, subject to consensus and cover-song guards. The target directory
   is checked first. Top-level `sibling_dirs` optionally adds recursively scanned
   external reference roots; batch builds that filename-only index once per run.
+  Top-level `sibling_index` names `bloodtag scan --jsonl` exports, enables
+  sibling hints by default, and loads their tag metadata once per batch run as a
+  lower tier after recursive sibling directories without opening indexed audio.
 - `filename_hints` -- optional top-level default or per-item override (off by
   default). It is the lowest-priority `Artist - Title` filename seed, used only
   for artist/title evidence still empty after tags/patch, AcoustID, recognizer,

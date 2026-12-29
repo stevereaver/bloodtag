@@ -29,7 +29,7 @@ bloodtag set FILE [--dry-run] [--force] [--no-backup]
 bloodtag batch MANIFEST [--dry-run equivalent via manifest flags]
 bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
                      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]
-                     [--recognizer-cmd CMD] [--sibling-hints] [--sibling-dir DIR]
+                     [--recognizer-cmd CMD] [--sibling-hints] [--sibling-dir DIR] [--sibling-index JSONL]
                      [--filename-hints] [--discogs-genre GENRE] [--discogs-style STYLE] [--discogs-year YEAR]
                      [--dry-run] [--force] [--no-backup]
 ```
@@ -105,6 +105,7 @@ bloodtag scan E:\Music --missing-only --csv missing.csv
   "dry_run": false, "force": false, "no_backup": false,
   "sibling_hints": false,
   "sibling_dirs": ["reference-library"],
+  "sibling_index": ["E:/music/library-scan.jsonl"],
   "filename_hints": false,
   "discogs": { "token": "...", "interval_ms": 1100,
                "genre": "Electronic", "style": "Techno", "year": "1992" },
@@ -120,7 +121,10 @@ bloodtag scan E:\Music --missing-only --csv missing.csv
   per-item `"sibling_hints": true` opts into cautious sibling artist inference
   for artistless Discogs items (off by default; per-item values override the
   top-level default). Top-level `"sibling_dirs"` adds recursively scanned
-  external reference roots, indexed once per batch run. Top-level or per-item
+  external reference roots, indexed once per batch run. Top-level
+  `"sibling_index"` loads `scan --jsonl` library exports as a lower sibling tier,
+  enables sibling hints by default, and never opens indexed audio files.
+  Top-level or per-item
   `"filename_hints": true` opts into the lower-priority filename fallback.
 - `discogs.token` falls back to the `DISCOGS_TOKEN` env var; `interval_ms`
   defaults to 1100. Optional `discogs.genre`/`style`/`year` are crate-level
@@ -171,6 +175,10 @@ such as `Track 08` or `audiotrack 17`, and any title still ending in `.mp3`,
   per-item `discogs_genre`/`discogs_style`/`discogs_year` overrides; omitting them
   keeps searches unfiltered. Pass `year` through as supplied (for example
   `1992`, or `1990-1995` when supported by Discogs).
+  Artist-less files with BPM+Camelot or club-mix filename/title evidence try
+  `genre=Electronic` first when no explicit genre filter is configured; unpinned
+  artist-less `source: "discogs"` matches are capped low/unsafe rather than
+  silently writing a guessed artist.
 - Matching is punctuation-insensitive (`"Damn It"` ≈ `"Damn' It"`), preserves
   mix descriptors (`(Fly Version)`), strips ` (N)` artist suffixes, and only
   writes `disc_number`/`disc_total` on multi-disc releases. ID3 numeric genre
@@ -191,12 +199,14 @@ such as `Track 08` or `audiotrack 17`, and any title still ending in `.mp3`,
   and filename title+mix only seed normal Discogs verification/scoring; they
   are not blindly copied. Responses carry a non-fatal `sibling_hint:` warning
   naming the source sibling, or a conflict warning when inference is aborted.
-- **Cross-directory siblings:** repeatable `--sibling-dir DIR` implies
+- **Cross-directory/index siblings:** repeatable `--sibling-dir DIR` implies
   `--sibling-hints`; batch `"sibling_dirs": [...]` supplies the same external
-  roots. The immediate parent directory is always tier 1. Recursive tier-2
-  roots are indexed by filename, scanned only after tier 1 misses, opened only
-  on normalized-base-title matches, and cached once per batch run. Tier-2 hits
-  use the same guards and identify the matched sibling path in the warning.
+  roots. Repeatable `--sibling-index JSONL` / batch `"sibling_index": [...]`
+  loads `bloodtag scan --jsonl` exports as tier 3 using only stored tag metadata
+  (never opening indexed audio). The parent directory is tier 1, recursive
+  directories tier 2, and index rows tier 3; all tiers use the same consensus,
+  target-self-exclusion, and cover-song guards. Index hits warn with
+  `sibling_hint: inferred artist '...' from index '...'`.
 - **Filename hints:** `--filename-hints` / batch `"filename_hints": true` is a
   strictly last-resort opt-in. It parses `Artist - Title` filenames using the
   DJ/scene cleanup pipeline, preserves musical mix descriptors, skips generic,

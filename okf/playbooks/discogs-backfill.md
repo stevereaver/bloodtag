@@ -63,15 +63,23 @@ generate a personal access token) rather than guessing.
   artist, and an explicit artist prefix in the target filename rejects
   disagreeing siblings as a cover-song guard. The same directory is tier 1;
   repeatable `--sibling-dir` or top-level batch `sibling_dirs` adds recursive
-  external reference roots as tier 2, indexed once per batch run. The result
-  seeds normal Discogs verification rather than being copied blindly, and is
-  reported in a non-fatal `sibling_hint:` warning (with the external sibling
-  path for tier-2 matches).
+  external reference roots as tier 2, indexed once per batch run. Repeatable
+  `--sibling-index` or top-level batch `sibling_index` adds tier-3 tag metadata
+  from `bloodtag scan --jsonl` exports without opening indexed audio files. The
+  result seeds normal Discogs verification rather than being copied blindly,
+  and is reported in a non-fatal `sibling_hint:` warning (with the external
+  sibling path or scan-index source path).
 - `--filename-hints` / batch `filename_hints` is a separate last-resort opt-in.
   It parses `Artist - Title` filenames after DJ/scene cleanup, skips generic or
   domain-shaped names, fills only artist/title evidence still missing after
   tags, AcoustID, recognizer, and sibling hints, and still requires normal
   Discogs verification plus the unsafe guard. Use is reported as `filename_hint:`.
+- Artist-less searches with strong DJ metadata (BPM+Camelot prefix or a
+  club/extended/dub/remix/edit descriptor) try `genre=Electronic` first when no
+  explicit genre filter is configured, then fall back to unfiltered search only
+  if that pass has zero candidates. Unpinned artist-less `source: "discogs"`
+  matches are always capped low so they are unsafe for review rather than
+  silently writing a guessed artist.
 - `"discogs_release_id"` / `--release-id` pins a release and skips the
   search; use it after inspecting `candidates` in a dry run.
 - Unless `--dry-run`/`--force`, a `track: null` match (with a known title) or

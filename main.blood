@@ -1432,6 +1432,7 @@ fn resolve_discogs_lookup(
         .None => (),
     }
 
+    let dj_bias: bool = dj_metadata_signal(opt_str(seed.title.clone()), path_file_name(file.clone()))
     let evidence: LocalEvidence = collect_local_evidence(seed.clone(), sibling_artist.clone(), sibling_title.clone(), filename_hint.clone())
     let effective_aid: Option<AidInfo> = aid.clone()
     let aid_conflict0: bool = match aid.clone() {
@@ -1573,6 +1574,7 @@ fn resolve_discogs_lookup(
             sibling_title: sibling_title.clone(),
             filename_artist: raw_filename_artist.clone(),
             filename_title: raw_filename_title.clone(),
+            dj_electronic_bias: dj_bias,
         }
         lookup_tried_local = true
         let local_result = try dg_lookup(mut gate, token.clone(), seed.clone(), local_opts)
@@ -1599,6 +1601,7 @@ fn resolve_discogs_lookup(
         sibling_title: sibling_title.clone(),
         filename_artist: filename_artist.clone(),
         filename_title: filename_title.clone(),
+        dj_electronic_bias: dj_bias,
     }
     let primary_result = try dg_lookup(mut gate, token.clone(), seed.clone(), primary_opts)
     let lookup: DgLookup = match move primary_result {
@@ -1638,6 +1641,7 @@ fn resolve_discogs_lookup(
             sibling_title: sibling_title.clone(),
             filename_artist: raw_filename_artist.clone(),
             filename_title: raw_filename_title.clone(),
+            dj_electronic_bias: dj_bias,
         }
         let fallback_result = try dg_lookup(mut gate, token.clone(), seed.clone(), fallback_opts)
         match move fallback_result {
@@ -1688,6 +1692,7 @@ priv fn cmd_discogs(
     recognizer_cmd: Option<str>,
     sibling_hints: bool,
     sibling_dirs: Vec<str>,
+    sibling_index_files: Vec<str>,
     filename_hints: bool,
     dg_genre: str,
     dg_style: str,
@@ -1733,9 +1738,9 @@ priv fn cmd_discogs(
         .None => (),
     }
     let gate: RateGate = rate_gate_new(interval_ms)
-    let cli_sibling_index: SiblingIndex = lazy_sibling_index(sibling_dirs.clone())
+    let cli_sibling_index: SiblingIndex = lazy_sibling_index_with_files(sibling_dirs.clone(), sibling_index_files.clone())
     let resolution: LookupResolution = try {
-        resolve_discogs_lookup(mut gate, token.clone(), file.clone(), canon.clone(), dur, release_id, aid, recognizer, dg_genre.clone(), dg_style.clone(), dg_year.clone(), sibling_hints, filename_hints, mut cli_sibling_index)?
+        resolve_discogs_lookup(mut gate, token.clone(), file.clone(), canon.clone(), dur, release_id, aid, recognizer, dg_genre.clone(), dg_style.clone(), dg_year.clone(), sibling_hints || sibling_dirs.len() > 0u64 || sibling_index_files.len() > 0u64, filename_hints, mut cli_sibling_index)?
     } catch {
         e => return emit_error("discogs", .Some(file.clone()), e.code.clone(), e.message.clone()),
     }
@@ -1827,7 +1832,7 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
     let rec_opts: Option<RecognizerOpts> = m.recognizer.clone()
     let agate: RateGate = rate_gate_new(AID_INTERVAL_MS)
     let mgate: RateGate = rate_gate_new(MB_INTERVAL_MS)
-    let batch_sibling_index: SiblingIndex = lazy_sibling_index(m.sibling_dirs.clone())
+    let batch_sibling_index: SiblingIndex = lazy_sibling_index_with_files(m.sibling_dirs.clone(), m.sibling_index.clone())
     let preps: Vec<Prep> = []
     let files: Vec<str> = []
     let matches: Vec<Option<DiscogsMatch>> = []
@@ -1890,7 +1895,7 @@ fn cmd_batch(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ht
             }
             let item_sibling_hints: bool = match m.operations[i].sibling_hints {
                 .Some(v) => v,
-                .None => m.sibling_hints == .Some(true),
+                .None => m.sibling_hints == .Some(true) || m.sibling_index.len() > 0u64,
             }
             let item_filename_hints: bool = match m.operations[i].filename_hints {
                 .Some(v) => v,
@@ -2012,7 +2017,7 @@ fn usage_text() -> str {
     s.push("\n  batch MANIFEST                                 apply manifest operations")
     s.push("\n  discogs FILE [--token T] [--interval-ms N] [--release-id ID]")
     s.push("\n      [--acoustid] [--acoustid-key K] [--fpcalc PATH] [--min-score F]")
-    s.push("\n      [--recognizer-cmd CMD] [--sibling-hints] [--sibling-dir DIR] [--filename-hints]")
+    s.push("\n      [--recognizer-cmd CMD] [--sibling-hints] [--sibling-dir DIR] [--sibling-index JSONL] [--filename-hints]")
     s.push("\n      [--discogs-genre GENRE]")
     s.push("\n      [--discogs-style STYLE] [--discogs-year YEAR] [--dry-run] [--force] [--no-backup]")
     s.push("\n      look up the release on Discogs and fill empty fields (token: --token, discogs.token, or DISCOGS_TOKEN)")
@@ -2020,6 +2025,7 @@ fn usage_text() -> str {
     s.push("\n      --recognizer-cmd runs CMD FILE as a secondary recognizer fallback")
     s.push("\n      --sibling-hints cautiously seeds missing artist/title evidence from matching tagged siblings")
     s.push("\n      --sibling-dir DIR recursively adds a sibling search root (repeatable; implies --sibling-hints)")
+    s.push("\n      --sibling-index JSONL loads a scan --jsonl library index (repeatable; implies --sibling-hints)")
     s.push("\n      --filename-hints cautiously uses Artist - Title filename evidence as the lowest-priority seed")
     s.push("\n      --discogs-genre/style/year narrow every Discogs search pass")
     s.push("\n")
@@ -2190,6 +2196,7 @@ pub fn main() -> u8 {
             let recognizer_cmd: Option<str> = .None
             let sibling_hints: bool = false
             let sibling_dirs: Vec<str> = []
+            let sibling_index_files: Vec<str> = []
             let filename_hints: bool = false
             let dg_genre: str = ""
             let dg_style: str = ""
@@ -2220,6 +2227,13 @@ pub fn main() -> u8 {
                         return emit_error("discogs", file.clone(), "bad_request", "--sibling-dir requires a value")
                     }
                     sibling_dirs.push(args[i + 1u64].clone())
+                    sibling_hints = true
+                    i += 2u64
+                } else if a == "--sibling-index" {
+                    if i + 1u64 >= args.len() {
+                        return emit_error("discogs", file.clone(), "bad_request", "--sibling-index requires a value")
+                    }
+                    sibling_index_files.push(args[i + 1u64].clone())
                     sibling_hints = true
                     i += 2u64
                 } else if a == "--token" {
@@ -2312,7 +2326,7 @@ pub fn main() -> u8 {
                 .Some(f) => f,
                 .None => return usage(),
             }
-            return cmd_discogs(file, token, interval_ms, dry, force, no_backup, release_id, acoustid, aid_key, fpcalc, min_score, recognizer_cmd, sibling_hints, sibling_dirs, filename_hints, dg_genre, dg_style, dg_year)
+            return cmd_discogs(file, token, interval_ms, dry, force, no_backup, release_id, acoustid, aid_key, fpcalc, min_score, recognizer_cmd, sibling_hints, sibling_dirs, sibling_index_files, filename_hints, dg_genre, dg_style, dg_year)
         }
         emit_error(command, .None, "bad_request", "unknown command")
     }
