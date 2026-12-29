@@ -1,0 +1,4 @@
+# Optional external dependencies for the Python recognizer scripts only.
+# bloodtag itself does not require Python or these packages.
+shazamio
+yt-dlp

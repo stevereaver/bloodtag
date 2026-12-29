@@ -7,3 +7,5 @@
 *.o
 *.obj
 /id3tag
+__pycache__/
+*.pyc

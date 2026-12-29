@@ -3962,7 +3962,7 @@ test "recognizer compilation placeholder is dropped from discogs artist query" {
         assert lookup.patch.artist == .Some("R. D. Burman")
         assert lookup.patch.album_artist == .Some("R. D. Burman")
         assert lookup.patch.genre == .Some("Bollywood")
-        assert lookup.confidence == 55.0
+        assert lookup.confidence == 65.0
         assert lookup.confidence_level == "medium"
     }
 }
@@ -4081,7 +4081,8 @@ test "various compilation without track artist credit leaves track artist empty"
     let (patch, filled): (Patch, Vec<str>) = dg_build_patch(c.clone(), rel.clone(), .Some(hit.clone()), .None, .None)
     assert patch.artist == .None
     assert !filled.contains("artist")
-    assert patch.album_artist == .Some("Various")
+    assert patch.album_artist == .None
+    assert !filled.contains("album_artist")
 
     let rec: RecognizerInfo = RecognizerInfo { artist: "R. D. Burman".clone(), title: "Ek Chatur Naar (Padosan)".clone(), album: "".clone(), confidence: 0.95 }
     let (patch2, filled2): (Patch, Vec<str>) = dg_build_patch(c, rel, .Some(hit), .None, .Some(rec))
@@ -4141,6 +4142,100 @@ test "various artists compilation uses per-track artist credits" {
     assert patch.artist == .Some("84Bit")
     assert patch.album_artist == .Some("Various")
     assert filled.contains("artist")
+}
+
+test "discogs album parenthetical and bilingual title match exactly" {
+    assert track_score("Ek Chatur Naar", "Ek Chatur Naar = एक चतुर नार") == 4u64
+    let rel: DgRelease = dg_release_fixture()
+    rel.title = "Padosan / Kohinoor"
+    let tracks: Vec<DgTrack> = []
+    tracks.push(dg_track("A", "Ek Chatur Naar = एक चतुर नार"))
+    rel.tracklist = tracks
+    let hit: Option<DgTrackHit> = match_release_track(rel.clone(), "Ek Chatur Naar (Padosan)", .None)
+    assert hit.is_some()
+    match hit {
+        .Some(h) => {
+            assert h.score == 4u64
+            assert h.position == "A"
+        },
+        .None => assert false,
+    }
+    let q: DgQuery = DgQuery { artist: "".clone(), album: "".clone(), title: "Ek Chatur Naar (Padosan)".clone() }
+    let cand: DgCand = eval_release(rel, q, .None)
+    assert cand.score == 65u64
+}
+
+test "discogs prefers real artist soundtrack over various unknown compilation" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&track=Ek+Chatur+Naar" }, 200, "{\"results\":[{\"id\":7775967,\"type\":\"release\",\"title\":\"Various - Guishan Kumar Presents DJ Hot Remix Volume 2\",\"year\":\"2004\"},{\"id\":9514508,\"type\":\"release\",\"title\":\"R. D. Burman, Naushad - Padosan / Kohinoor\",\"year\":\"1974\"},{\"id\":11470835,\"type\":\"release\",\"title\":\"R. D. Burman - Padosan\",\"year\":\"2018\"}]}")
+        http.ClientStubCtrl.on_get("/releases/7775967", 200, "{\"id\":7775967,\"title\":\"Guishan Kumar Presents DJ Hot Remix Volume 2\",\"artists\":[{\"name\":\"Various\"}],\"released\":\"2004\",\"year\":2004,\"tracklist\":[{\"position\":\"18\",\"title\":\"Ek Chatur Naar - Padosan\",\"type_\":\"track\",\"artists\":[{\"name\":\"Unknown Artist\"}]}],\"formats\":[{\"name\":\"CD\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/7775967\"}")
+        http.ClientStubCtrl.on_get("/releases/9514508", 200, "{\"id\":9514508,\"title\":\"Padosan / Kohinoor\",\"artists\":[{\"name\":\"R. D. Burman\"},{\"name\":\"Naushad\"}],\"released\":\"1974\",\"year\":1974,\"tracklist\":[{\"position\":\"A\",\"title\":\"Ek Chatur Naar = एक चतुर नार\",\"type_\":\"track\",\"artists\":[{\"name\":\"Kishore Kumar\"},{\"name\":\"Manna Dey\"},{\"name\":\"Mehmood\"}]}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/9514508\"}")
+        http.ClientStubCtrl.on_get("/releases/11470835", 200, "{\"id\":11470835,\"title\":\"Padosan\",\"artists\":[{\"name\":\"R. D. Burman\"}],\"released\":\"2018\",\"year\":2018,\"tracklist\":[{\"position\":\"B1\",\"title\":\"Ek Chatur Naar\",\"type_\":\"track\",\"artists\":[{\"name\":\"Kishore Kumar\"},{\"name\":\"Manna Dey\"},{\"name\":\"Mehmood\"}]}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/11470835\"}")
+        let c: Canonical = std.Default.default()
+        c.title = .Some("Track 18")
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Various Artists".clone(), title: "Ek Chatur Naar (Padosan)".clone(), album: "".clone(), genre: "Bollywood".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None, recognizer: .Some(rec) }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        let score951: u64 = 0u64
+        let score114: u64 = 0u64
+        let year951: u64 = 0u64
+        let year114: u64 = 0u64
+        for i in 0..lookup.candidates.len() {
+            if lookup.candidates[i].release.id == 9514508u64 {
+                score951 = lookup.candidates[i].score
+                year951 = lookup.candidates[i].year
+            }
+            if lookup.candidates[i].release.id == 11470835u64 {
+                score114 = lookup.candidates[i].score
+                year114 = lookup.candidates[i].year
+            }
+        }
+        assert score951 == 65u64
+        assert score114 == 65u64
+        assert year951 == 1974u64
+        assert year114 == 2018u64
+        assert lookup.release.id == 9514508u64
+        assert lookup.patch.artist == .Some("Kishore Kumar, Manna Dey, Mehmood")
+        assert lookup.patch.year == .Some("1974")
+        assert lookup.patch.album == .Some("Padosan / Kohinoor")
+        assert lookup.patch.title == .Some("Ek Chatur Naar")
+        match lookup.hit {
+            .Some(h) => assert h.score == 4u64,
+            .None => assert false,
+        }
+    }
+}
+
+test "real artist noncompilation beats various compilation for same track" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&track=You+Got+Me" }, 200, "{\"results\":[{\"id\":910,\"type\":\"release\",\"title\":\"Various - Anthology\",\"year\":\"2019\"},{\"id\":911,\"type\":\"release\",\"title\":\"Solo Artist - You Got Me\",\"year\":\"2020\"}]}")
+        http.ClientStubCtrl.on_get("/releases/910", 200, "{\"id\":910,\"title\":\"Anthology\",\"artists\":[{\"name\":\"Various\"}],\"released\":\"2019\",\"year\":2019,\"tracklist\":[{\"position\":\"1\",\"title\":\"You Got Me\",\"type_\":\"track\",\"artists\":[{\"name\":\"84Bit\"}]}],\"formats\":[{\"name\":\"CD\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/910\"}")
+        http.ClientStubCtrl.on_get("/releases/911", 200, "{\"id\":911,\"title\":\"You Got Me\",\"artists\":[{\"name\":\"Solo Artist\"}],\"released\":\"2020\",\"year\":2020,\"tracklist\":[{\"position\":\"1\",\"title\":\"You Got Me\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"CD\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/911\"}")
+        let c: Canonical = std.Default.default()
+        c.title = .Some("You Got Me")
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 911u64
+        assert lookup.candidates[0].release.id == 911u64
+        assert lookup.patch.artist == .Some("Solo Artist")
+    }
+}
+
+test "various compilation real track artist wins when it is the only match" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&track=You+Got+Me" }, 200, "{\"results\":[{\"id\":912,\"type\":\"release\",\"title\":\"Various - Anthology\",\"year\":\"2019\"}]}")
+        http.ClientStubCtrl.on_get("/releases/912", 200, "{\"id\":912,\"title\":\"Anthology\",\"artists\":[{\"name\":\"Various\"}],\"released\":\"2019\",\"year\":2019,\"tracklist\":[{\"position\":\"1\",\"title\":\"You Got Me\",\"type_\":\"track\",\"artists\":[{\"name\":\"84Bit\"}]}],\"formats\":[{\"name\":\"CD\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/912\"}")
+        let c: Canonical = std.Default.default()
+        c.title = .Some("You Got Me")
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 912u64
+        assert lookup.patch.artist == .Some("84Bit")
+        assert lookup.patch.album_artist == .Some("Various")
+    }
 }
 
 test "multi artist credits normalize dotted initialisms connectors and order" {

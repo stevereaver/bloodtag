@@ -925,11 +925,11 @@ fn mix_part(t: str) -> str {
     out
 }
 
-/// Scores a wanted title against a Discogs track title:
+/// Scores a wanted title against one form of a Discogs track title:
 /// 4 = exact after normalization (incl. mix), 3 = same base + same mix,
 /// 2 = same base with a different or extra mix, 1 = base with missing mix or
 /// containment, 0 = unrelated.
-fn track_score(want: str, got: str) -> u64 {
+fn track_score_direct(want: str, got: str) -> u64 {
     let want_clean: str = strip_reissue_suffix_descriptors(discogs_clean_title(want))
     let got_clean: str = strip_reissue_suffix_descriptors(discogs_clean_title(got))
     let wf: str = norm_track(want_clean)
@@ -946,6 +946,62 @@ fn track_score(want: str, got: str) -> u64 {
     }
     if wf.len > 0u64 && tf.len > 0u64 && (tf.contains(wf) || wf.contains(tf)) { return 1u64 }
     0u64
+}
+
+fn track_score(want: str, got: str) -> u64 {
+    let best: u64 = track_score_direct(want.clone(), got.clone())
+    let forms: Vec<str> = got.split(" = ")
+    if forms.len() > 1u64 {
+        let left: str = std.text.trim(forms[0].clone())
+        if left.len > 0u64 {
+            let alt: u64 = track_score_direct(want, left)
+            if alt > best { best = alt }
+        }
+    }
+    best
+}
+
+fn trailing_suffix_parts(s: str) -> Option<(str, str)> {
+    let cur: str = std.text.trim(s)
+    let n: u64 = cur.len
+    if n < 3u64 { return .None }
+    let close: u8 = cur.byte(n - 1u64)
+    let open: u8 = 0u8
+    if close == 41u8 {
+        open = 40u8
+    } else if close == 93u8 {
+        open = 91u8
+    } else {
+        return .None
+    }
+    let lp: u64 = 0u64
+    let found: bool = false
+    for i in 0u64..n - 1u64 {
+        if cur.byte(i) == open {
+            lp = i
+            found = true
+        }
+    }
+    if !found || lp == 0u64 { return .None }
+    let inner: str = std.text.trim(cur[lp + 1u64..n - 1u64].clone())
+    let base: str = std.text.trim(cur[0u64..lp].clone())
+    if inner.len == 0u64 || base.len == 0u64 { return .None }
+    .Some((base, inner))
+}
+
+fn album_suffix_in_release_title(title: str, rel_title: str) -> Option<(str, str)> {
+    match trailing_suffix_parts(title) {
+        .Some((base, inner)) => {
+            let ni: str = norm_track(inner.clone())
+            let nr: str = norm_track(rel_title)
+            if ni.len > 0u64 && nr.len > 0u64 && nr.contains(ni) {
+                .Some((base, inner))
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
 }
 
 /// Parses a Discogs track duration ("MM:SS" or "H:MM:SS") into seconds.
@@ -1255,6 +1311,27 @@ fn placeholder_artist_value(s: str) -> bool {
     unknown_artist_placeholder(s) || compilation_artist_placeholder(s)
 }
 
+fn candidate_has_real_artist(rel: DgRelease, hit: Option<DgTrackHit>) -> bool {
+    match hit {
+        .Some(h) => {
+            let hit_names: str = artist_names_list(h.artists)
+            if hit_names.len > 0u64 && !placeholder_artist_value(hit_names.clone()) { return true }
+        },
+        .None => (),
+    }
+    let names: str = artist_names(rel)
+    names.len > 0u64 && !placeholder_artist_value(names)
+}
+
+fn clean_dg_track_title(title: str) -> str {
+    let forms: Vec<str> = title.split(" = ")
+    if forms.len() > 1u64 {
+        let left: str = std.text.trim(forms[0].clone())
+        if left.len > 0u64 { return left }
+    }
+    title.clone()
+}
+
 fn placeholder_genre_value(s: str) -> bool {
     let g: str = std.text.lower(std.text.trim(s))
     g == "other" || g == "unknown" || g == "none" || url_spam_text(g)
@@ -1369,7 +1446,8 @@ fn dg_build_patch(c: Canonical, rel: DgRelease, hit: Option<DgTrackHit>, aid: Op
         .Some(h) => artist_names_list(h.artists),
         .None => "",
     }
-    let track_artist_names: str = if compilation_artist_placeholder(names.clone()) && hit_names.len > 0u64 { hit_names } else { names.clone() }
+    let real_candidate: bool = candidate_has_real_artist(rel.clone(), hit.clone())
+    let track_artist_names: str = if hit_names.len > 0u64 && !placeholder_artist_value(hit_names.clone()) { hit_names } else { names.clone() }
     let fallback_artist: str = ""
     match aid.clone() {
         .Some(a) => {
@@ -1388,7 +1466,8 @@ fn dg_build_patch(c: Canonical, rel: DgRelease, hit: Option<DgTrackHit>, aid: Op
         p.artist = .Some(patch_artist_names.clone())
         filled.push("artist")
     }
-    if names.len > 0u64 && field_empty(c, "album_artist") {
+    let suppress_placeholder_album_artist: bool = compilation_artist_placeholder(names.clone()) && !real_candidate && field_empty(c, "artist")
+    if names.len > 0u64 && field_empty(c, "album_artist") && !suppress_placeholder_album_artist {
         p.album_artist = .Some(names.clone())
         filled.push("album_artist")
     }
@@ -1451,7 +1530,7 @@ fn dg_build_patch(c: Canonical, rel: DgRelease, hit: Option<DgTrackHit>, aid: Op
     match hit {
         .Some(h) => {
             if h.title.len > 0u64 && field_empty(c, "title") {
-                p.title = .Some(h.title.clone())
+                p.title = .Some(clean_dg_track_title(h.title.clone()))
                 filled.push("title")
             }
             if opt_empty(c.track_number) {
@@ -1622,9 +1701,12 @@ fn artist_pts(level: u64) -> u64 {
 fn album_pts(qalbum: str, rel_title: str) -> u64 {
     if qalbum.len == 0u64 { return 0u64 }
     let na: str = norm_track(qalbum)
-    let nt: str = norm_track(rel_title)
+    let nt: str = norm_track(rel_title.clone())
     if na.len == 0u64 || nt.len == 0u64 { return 0u64 }
     if na == nt { return 10u64 }
+    for component in rel_title.split("/") {
+        if norm_track(component) == na { return 10u64 }
+    }
     if nt.contains(na) || na.contains(nt) { return 5u64 }
     0u64
 }
@@ -1651,7 +1733,7 @@ fn dur_pts(diff: Option<f64>) -> u64 {
     }
 }
 
-fn match_release_track_with_artist(rel: DgRelease, title: str, file_s: Option<f64>, want_artist: str) -> Option<DgTrackHit> {
+fn match_release_track_with_artist_raw(rel: DgRelease, title: str, file_s: Option<f64>, want_artist: str) -> Option<DgTrackHit> {
     let w: str = norm_track(title)
     if w.len == 0u64 { return .None }
     let (discs, disc_total): (Vec<u64>, u64) = disc_assignments(rel.clone())
@@ -1710,6 +1792,26 @@ fn match_release_track_with_artist(rel: DgRelease, title: str, file_s: Option<f6
     if best_score == 0u64 { .None } else { best }
 }
 
+fn dg_hit_title_score(hit: Option<DgTrackHit>) -> u64 {
+    match hit {
+        .Some(h) => h.score,
+        .None => 0u64,
+    }
+}
+
+fn match_release_track_with_artist(rel: DgRelease, title: str, file_s: Option<f64>, want_artist: str) -> Option<DgTrackHit> {
+    let album_suffix: Option<(str, str)> = album_suffix_in_release_title(title.clone(), rel.title.clone())
+    let best: Option<DgTrackHit> = match_release_track_with_artist_raw(rel.clone(), title.clone(), file_s, want_artist.clone())
+    match album_suffix {
+        .Some((stripped, _paren)) => {
+            let alt: Option<DgTrackHit> = match_release_track_with_artist_raw(rel, stripped, file_s, want_artist)
+            if dg_hit_title_score(alt.clone()) > dg_hit_title_score(best.clone()) { best = alt }
+        },
+        .None => (),
+    }
+    best
+}
+
 /// Scores one fetched release against the query: artist alignment, album
 /// title, tracklist match (title + mix), and audio-duration proximity.
 fn eval_release(rel: DgRelease, q: DgQuery, file_s: Option<f64>) -> DgCand {
@@ -1720,8 +1822,20 @@ fn eval_release(rel: DgRelease, q: DgQuery, file_s: Option<f64>) -> DgCand {
         .None => 0u64,
     }
     let effective_artist_level: u64 = if track_level > release_level { track_level } else { release_level }
-    let score: u64 = artist_pts(effective_artist_level)
-    score += album_pts(q.album, rel.title.clone())
+    let score: u64 = if q.artist.len == 0u64 && !candidate_has_real_artist(rel.clone(), hit.clone()) {
+        0u64
+    } else {
+        artist_pts(effective_artist_level)
+    }
+    let album_points: u64 = album_pts(q.album.clone(), rel.title.clone())
+    match album_suffix_in_release_title(q.title.clone(), rel.title.clone()) {
+        .Some((_base, album_name)) => {
+            let suffix_points: u64 = album_pts(album_name, rel.title.clone())
+            if suffix_points > album_points { album_points = suffix_points }
+        },
+        .None => (),
+    }
+    score += album_points
     let ddiff: Option<f64> = .None
     match hit.clone() {
         .Some(h) => {
@@ -2025,7 +2139,9 @@ fn dg_pass_confident(cands: Vec<DgCand>, recognizer_verified: bool) -> bool {
                 if recognizer_verified && h.score >= 3u64 {
                     score = if score + 20u64 > 100u64 { 100u64 } else { score + 20u64 }
                 }
-                if confidence_level(score) != "low" { return true }
+                let placeholder_compilation: bool = compilation_artist_placeholder(artist_names(cands[i].release.clone()))
+                    && !candidate_has_real_artist(cands[i].release.clone(), cands[i].hit.clone())
+                if confidence_level(score) != "low" && !placeholder_compilation { return true }
             },
             .None => (),
         }
@@ -2038,6 +2154,44 @@ fn append_cands(move dst: Vec<DgCand>, src: Vec<DgCand>) -> Vec<DgCand> {
         dst.push(src[i].clone())
     }
     dst
+}
+
+fn dg_cand_compilation(cand: DgCand) -> bool {
+    compilation_artist_placeholder(artist_names(cand.release))
+}
+
+fn dg_cand_real_noncompilation(cand: DgCand) -> bool {
+    cand.hit.is_some() && !dg_cand_compilation(cand.clone()) && candidate_has_real_artist(cand.release.clone(), cand.hit.clone())
+}
+
+fn dg_prefer_real_noncompilation(cands: Vec<DgCand>) -> bool {
+    for i in 0..cands.len() {
+        if dg_cand_real_noncompilation(cands[i].clone()) { return true }
+    }
+    false
+}
+
+fn dg_rank_score(cand: DgCand, prefer_real_noncompilation: bool) -> u64 {
+    if prefer_real_noncompilation && dg_cand_compilation(cand.clone()) {
+        if cand.score > 10u64 { cand.score - 10u64 } else { 0u64 }
+    } else {
+        cand.score
+    }
+}
+
+fn dg_cand_better(ci: DgCand, cb: DgCand, prefer_real_noncompilation: bool) -> bool {
+    let si: u64 = dg_rank_score(ci.clone(), prefer_real_noncompilation)
+    let sb: u64 = dg_rank_score(cb.clone(), prefer_real_noncompilation)
+    if si != sb { return si > sb }
+    let compi: bool = dg_cand_compilation(ci.clone())
+    let compb: bool = dg_cand_compilation(cb.clone())
+    if compi != compb { return !compi }
+    if ci.year != cb.year { return ci.year < cb.year }
+    match (ci.duration_diff, cb.duration_diff) {
+        (.Some(a), .Some(b)) => a < b,
+        (.Some(_a), .None) => true,
+        _ => false,
+    }
 }
 
 fn dg_find_or_none(s: str, needle: str) -> Option<u64> {
@@ -2520,8 +2674,10 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
             .None => fail AppError { code: "not_found", message: "no Discogs release matched the file's metadata" },
         }
     }
-    // Rank candidates: score descending, earliest year as tiebreak, then
-    // closest audio duration when the first two are tied.
+    // Rank candidates: score descending after discounting Various
+    // compilations when a real-artist non-compilation match exists, then prefer
+    // non-compilations, earliest year, and closest audio duration.
+    let prefer_real_noncompilation: bool = dg_prefer_real_noncompilation(cands.clone())
     let order: Vec<u64> = []
     let used: Vec<bool> = []
     for i in 0..cands.len() { used.push(false) }
@@ -2531,15 +2687,7 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
             if used[i] { continue }
             match best {
                 .Some(b) => {
-                    let cb = cands[b].clone()
-                    let ci = cands[i].clone()
-                    let duration_close: bool = match (ci.duration_diff, cb.duration_diff) {
-                        (.Some(a), .Some(b)) => a < b,
-                        (.Some(_a), .None) => true,
-                        _ => false,
-                    }
-                    if ci.score > cb.score || (ci.score == cb.score && ci.year < cb.year)
-                        || (ci.score == cb.score && ci.year == cb.year && duration_close) { best = .Some(i) }
+                    if dg_cand_better(cands[i].clone(), cands[b].clone(), prefer_real_noncompilation) { best = .Some(i) }
                 },
                 .None => best = .Some(i),
             }

@@ -41,6 +41,8 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
 - `batch` — read a manifest JSON file describing multiple `set` operations; all operations are validated before any write.
 - `discogs` � look the file up on the Discogs API, score candidate releases, and fill *empty* canonical fields from the best match (see below). Optional `--acoustid` runs an `fpcalc`/AcoustID fingerprint preflight first; `--recognizer-cmd` adds a secondary audio-recognizer fallback; `--sibling-hints` can cautiously infer a missing artist from same-title tagged siblings (`--sibling-dir` adds recursive reference roots; `--sibling-index` reuses a `scan --jsonl` library export); `--filename-hints` is an even lower-priority opt-in `Artist - Title` filename seed; `--discogs-genre`/`--discogs-style`/`--discogs-year` narrow searches for genre-specific crates; `--release-id` pins a release directly.
 
+External Python recognizer plugins for Shazam, YouTube Topic/Content ID metadata, and a hybrid fallback chain are documented in [recognizers/README.md](recognizers/README.md).
+
 ## Directory scanning
 
 `bloodtag scan DIR` inventories `.mp3`, `.flac`, and `.m4a` files (case-insensitive) without spawning per-file processes. It uses the same positioned metadata reads as `get`/`validate`, so large audio files are not loaded merely because their total size exceeds 512 MiB; only metadata header/block bytes are bounded (at most 64 MiB of ID3v2/FLAC metadata or `ftyp`/`moov` data). M4A `mdat` audio payloads are skipped by offset.
@@ -137,7 +139,7 @@ Rows are appended incrementally rather than buffering the library's tag objects 
   "discogs": { "token": "...", "interval_ms": 1100,
                "genre": "Electronic", "style": "Techno", "year": "1992" },
   "acoustid": { "api_key": "...", "fpcalc": "fpcalc", "min_score": 0.8 },
-  "recognizer": { "cmd": "python", "args": ["tools/shazam_recognizer.py"] }
+  "recognizer": { "cmd": "python", "args": ["recognizers/hybrid_recognizer.py"] }
 }
 ```
 
@@ -275,6 +277,7 @@ Failure:
 - `m4a.blood` - ISO BMFF box walking, iTunes `ilst` parse/write, `mvhd` duration, `stco`/`co64` maintenance
 - `tags.blood` — canonical mapping and patch application
 - `bloodtag_tests.blood` — unit tests (`blood test --engine vm`)
+- `recognizers/` - optional Python Shazam/YouTube/hybrid recognizer plugins and documentation
 - `schemas/` — JSON Schema documents for agent contracts
 - `okf/` — OKF v0.3 knowledge bundle for agent consumers (commands, contract, internals, playbooks)
 - `.devin/skills/bloodtag/` — agent skill describing bloodtag usage
