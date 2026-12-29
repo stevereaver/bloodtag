@@ -748,7 +748,7 @@ test "discogs_unsafe flags missing track and low confidence" {
         release: dg_release_empty(),
         hit: .None,
         patch: dg_empty_patch(),
-        filled: [],
+        filled: ["genre"],
         confidence: 10.0,
         confidence_level: "low",
         candidates: [],
@@ -761,7 +761,7 @@ test "discogs_unsafe flags missing track and low confidence" {
         release: dg_release_empty(),
         hit: .Some(DgTrackHit { number: 1u64, total: 1u64, disc: 1u64, disc_total: 1u64, title: "T".clone(), position: "1".clone(), score: 4u64, duration_s: .None }),
         patch: dg_empty_patch(),
-        filled: [],
+        filled: ["genre"],
         confidence: 80.0,
         confidence_level: "high",
         candidates: [],
@@ -3502,5 +3502,310 @@ test "cmd discogs and batch share filename-hint resolution parity" {
         assert batch_out.contains("filename_hint: inferred artist 'Parity Artist', title 'Parity Song (Club Mix)' from filename")
         assert batch_out.contains("\"confidence\":70")
         assert cli_out.contains("\"confidence\":70")
+    }
+}
+
+test "tags match filename trusts normalized tag and filename agreement" {
+    let swanky: Canonical = std.Default.default()
+    swanky.artist = .Some("Swanky Tunes")
+    swanky.title = .Some("Full House [Original Mix]")
+    assert tags_match_filename(swanky, "/music/75 - Swanky Tunes - Full House (Original Mix).mp3")
+
+    let nari: Canonical = std.Default.default()
+    nari.artist = .Some("Nari and Milani Vs. Kavido")
+    nari.title = .Some("Rust! [Original Mix]")
+    assert tags_match_filename(nari, "/music/82 - Nari & Milani vs. Kavido - Rust! (Original Mix).mp3")
+}
+
+test "tags match filename rejects missing partial generic and disagreeing identity" {
+    let empty: Canonical = std.Default.default()
+    assert !tags_match_filename(empty, "/music/ACDC - Ballroom Blitz.mp3")
+
+    let partial: Canonical = std.Default.default()
+    partial.title = .Some("Evelonpapa Evelonmama")
+    assert !tags_match_filename(partial, "/music/031_Pino D'angelo - Evelonpapa Evelonmama.mp3")
+
+    let generic: Canonical = std.Default.default()
+    generic.artist = .Some("Track Artist")
+    generic.title = .Some("Track 17")
+    assert !tags_match_filename(generic, "/music/Track Artist - Track 17.mp3")
+    assert !tags_match_filename(generic, "/music/17 Track 17.mp3")
+
+    let disagree: Canonical = std.Default.default()
+    disagree.artist = .Some("Swanky Tunes")
+    disagree.title = .Some("Full House (Original Mix)")
+    assert !tags_match_filename(disagree, "/music/ACDC - Ballroom Blitz.mp3")
+}
+
+test "discogs unsafe never rejects a zero-field no-op" {
+    let l: DgLookup = DgLookup {
+        release: dg_release_empty(),
+        hit: .None,
+        patch: empty_patch(),
+        filled: [],
+        confidence: 0.0,
+        confidence_level: "low",
+        candidates: [],
+        source: "discogs",
+        local_conflict: true,
+        local_conflict_message: "conflicting audio hit",
+        warnings: [],
+    }
+    assert !discogs_unsafe(l, "Some Title")
+}
+
+test "resolver ignores conflicting acoustid for trusted tag filename identity" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/75 - Swanky Tunes - Full House (Original Mix).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Swanky+Tunes&track=Full+House" }, 200, "{\"results\":[{\"id\":701,\"type\":\"release\",\"title\":\"Swanky Tunes - Full House\",\"year\":\"2014\"}]}")
+        http.ClientStubCtrl.on_get("/releases/701", 200, "{\"id\":701,\"title\":\"Full House\",\"artists\":[{\"name\":\"Swanky Tunes\"}],\"released\":\"2014-01-01\",\"genres\":[\"Electronic\"],\"styles\":[\"House\"],\"tracklist\":[{\"position\":\"1\",\"title\":\"Full House (Original Mix)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"File\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/701\"}")
+        let seed: Canonical = std.Default.default()
+        seed.artist = .Some("Swanky Tunes")
+        seed.title = .Some("Full House [Original Mix]")
+        let aid: AidInfo = AidInfo {
+            artist: "Alberto Costas".clone(),
+            title: "Utopía".clone(),
+            album: "".clone(),
+            album_is_compilation: false,
+            date: "".clone(),
+            duration_s: 200.0,
+            score: 0.97,
+            discogs_release_id: .Some(999u64),
+        }
+        let gate: RateGate = rate_gate_new(0u64)
+        let index: SiblingIndex = lazy_sibling_index([])
+        let resolution: LookupResolution = resolve_discogs_lookup(mut gate, "token", target, seed, .None, .None, .Some(aid), .None, "", "", "", false, false, mut index)?
+        assert resolution.lookup.release.id == 701u64
+        assert resolution.lookup.source == "discogs"
+        assert !resolution.lookup.local_conflict
+        assert !discogs_unsafe(resolution.lookup.clone(), resolution.title_known.clone())
+        assert resolution.notes.contains("acoustid: hit 'Alberto Costas - Utopía' conflicts with trusted tag+filename identity; ignoring audio hit")
+    }
+}
+
+test "resolver uses trusted tags and ignores recognizer when genre is placeholder" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/076-Tish - Were High (DJ Madskillz Remix).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Tish&track=Were+High" }, 200, "{\"results\":[{\"id\":702,\"type\":\"release\",\"title\":\"Tish - Were High\",\"year\":\"2014\"}]}")
+        http.ClientStubCtrl.on_get("/releases/702", 200, "{\"id\":702,\"title\":\"Were High\",\"artists\":[{\"name\":\"Tish\"}],\"released\":\"2014-01-01\",\"genres\":[\"Electronic\"],\"styles\":[\"House\"],\"tracklist\":[{\"position\":\"1\",\"title\":\"Were High (DJ Madskillz Remix)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"File\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/702\"}")
+        let seed: Canonical = std.Default.default()
+        seed.artist = .Some("Tish")
+        seed.title = .Some("Were High [DJ Madskillz Remix]")
+        seed.genre = .Some("Other")
+        seed.year = .Some("2014")
+        assert tags_match_filename(seed.clone(), target.clone())
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Fragma".clone(), title: "Toca's Miracle".clone(), album: "".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let index: SiblingIndex = lazy_sibling_index([])
+        let resolution: LookupResolution = resolve_discogs_lookup(mut gate, "token", target, seed, .None, .None, .None, .Some(rec), "", "", "", false, false, mut index)?
+        assert resolution.lookup.release.id == 702u64
+        assert resolution.lookup.source == "discogs"
+        assert resolution.lookup.patch.genre == .Some("House")
+        assert resolution.lookup.filled.contains("genre")
+        assert !discogs_unsafe(resolution.lookup.clone(), resolution.title_known.clone())
+    }
+}
+
+test "resolver returns clean no-op for complete trusted tags without discogs release" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/75 - Swanky Tunes - Full House (Original Mix).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        dg_stub_empty_ladder("Swanky Tunes", "Full House (Original Mix)")
+        let seed: Canonical = std.Default.default()
+        seed.artist = .Some("Swanky Tunes")
+        seed.title = .Some("Full House [Original Mix]")
+        seed.genre = .Some("Electronica grand public")
+        seed.year = .Some("2014")
+        let gate: RateGate = rate_gate_new(0u64)
+        let index: SiblingIndex = lazy_sibling_index([])
+        let resolution: LookupResolution = resolve_discogs_lookup(mut gate, "token", target, seed, .None, .None, .None, .None, "", "", "", false, false, mut index)?
+        assert resolution.lookup.release.id == 0u64
+        assert resolution.lookup.filled.len() == 0u64
+        assert resolution.lookup.patch.genre.is_none()
+        assert resolution.lookup.patch.year.is_none()
+        assert resolution.lookup.warnings.contains("discogs: no matching release; existing tags already complete")
+        assert !discogs_unsafe(resolution.lookup.clone(), resolution.title_known.clone())
+    }
+}
+
+test "cmd discogs and batch skip recognizer for trusted tag filename identity" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/cli")?
+        std.sys.Fs.make_dir_all("/batch")?
+        let cli_file: str = "/cli/75 - Swanky Tunes - Full House (Original Mix).mp3"
+        let batch_file: str = "/batch/75 - Swanky Tunes - Full House (Original Mix).mp3"
+        std.sys.Fs.write(cli_file.clone(), mp3_tag_fixture("Full House [Original Mix]", "Swanky Tunes"))?
+        std.sys.Fs.write(batch_file.clone(), mp3_tag_fixture("Full House [Original Mix]", "Swanky Tunes"))?
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Swanky+Tunes&track=Full+House" }, 200, "{\"results\":[{\"id\":701,\"type\":\"release\",\"title\":\"Swanky Tunes - Full House\",\"year\":\"2014\"}]}")
+        http.ClientStubCtrl.on_get("/releases/701", 200, "{\"id\":701,\"title\":\"Full House\",\"artists\":[{\"name\":\"Swanky Tunes\"}],\"released\":\"2014-01-01\",\"genres\":[\"Electronic\"],\"styles\":[\"House\"],\"tracklist\":[{\"position\":\"1\",\"title\":\"Full House (Original Mix)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"File\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/701\"}")
+
+        let cli_rc: u8 = cmd_discogs(cli_file, .Some("token"), 0u64, true, false, true, .None, false, .None, .None, 0.8, .Some("fake-recognizer"), false, [], false, "", "", "")
+        assert cli_rc == 0u8
+        let cli_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert cli_out.contains("\"release_id\":701")
+        assert !cli_out.contains("recognizer:")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let manifest: str = "{\"dry_run\":true,\"recognizer\":{\"cmd\":\"fake-recognizer\",\"args\":[]},\"discogs\":{\"token\":\"token\",\"interval_ms\":0},\"operations\":[{\"file\":\"/batch/75 - Swanky Tunes - Full House (Original Mix).mp3\",\"patch\":{},\"discogs\":true}]}"
+        std.sys.Fs.write("/batch/manifest.json", std.bytes.of_str(manifest))?
+        let batch_rc: u8 = cmd_batch("/batch/manifest.json")
+        assert batch_rc == 0u8
+        let batch_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert batch_out.contains("\"release_id\":701")
+        assert !batch_out.contains("recognizer:")
+    }
+}
+
+test "multispace filename parses artist title before whitespace collapse" {
+    let info: SiblingNameInfo = sibling_parse_filename("Fire   You Got Fire (Vocal Version).mp3")
+    assert info.artist == "Fire"
+    assert info.title == "You Got Fire (Vocal Version)"
+    assert info.base == "You Got Fire"
+    let fh: Option<FilenameHint> = infer_filename_hint("/music/Fire   You Got Fire (Vocal Version).mp3")
+    assert fh.is_some()
+    match fh {
+        .Some(h) => {
+            assert h.artist == "Fire"
+            assert h.title == "You Got Fire (Vocal Version)"
+            assert h.base == "You Got Fire"
+        },
+        .None => assert false,
+    }
+}
+
+test "separatorless filename verification adopts token-covered discogs release" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/130 5A TILT I DREAM.mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&q=TILT+I+DREAM" }, 200, "{\"results\":[{\"id\":801,\"type\":\"release\",\"title\":\"Tilt - I Dream\",\"year\":\"1995\"}]}")
+        http.ClientStubCtrl.on_get("/releases/801", 200, "{\"id\":801,\"title\":\"I Dream\",\"artists\":[{\"name\":\"Tilt\"}],\"released\":\"1995-01-01\",\"genres\":[\"Electronic\"],\"styles\":[\"House\"],\"tracklist\":[{\"position\":\"1\",\"title\":\"I Dream\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/801\"}")
+        let seed: Canonical = std.Default.default()
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Sebastian Gamboa".clone(), title: "Comin'".clone(), album: "".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let index: SiblingIndex = lazy_sibling_index([])
+        let resolution: LookupResolution = resolve_discogs_lookup(mut gate, "token", target, seed, .None, .None, .None, .Some(rec), "", "", "", false, true, mut index)?
+        assert resolution.lookup.release.id == 801u64
+        assert resolution.lookup.source == "discogs"
+        assert resolution.lookup.patch.artist == .Some("Tilt")
+        assert resolution.lookup.patch.title == .Some("I Dream")
+        assert resolution.lookup.filled.contains("artist")
+        assert resolution.lookup.filled.contains("title")
+        assert resolution.notes.contains("recognizer: hit 'Sebastian Gamboa - Comin'' conflicts with filename 'TILT I DREAM'; verified 'Tilt - I Dream' on Discogs")
+        assert !discogs_unsafe(resolution.lookup.clone(), resolution.title_known.clone())
+    }
+}
+
+test "separatorless token overlap and eligibility guards preserve unaffected filenames" {
+    assert filename_external_zero_overlap("TILT I DREAM", "Sebastian Gamboa", "Comin'")
+    assert filename_external_zero_overlap("Fire You Got Fire", "Jocelyn Brown", "Love's Gonna Get You")
+    assert !filename_external_zero_overlap("ANIMALS BABY LET ME TAKE YOU HOME", "The Animals", "Baby Let Me Take You Home")
+    assert !filename_external_zero_overlap("ACDC Ballroom Blitz", "Surf Punks", "Ballroom Blitz")
+    assert filename_phrase_verify_eligible("TILT I DREAM")
+    assert filename_phrase_verify_eligible("Fire You Got Fire")
+    assert !filename_phrase_verify_eligible("Track 17")
+    assert !filename_phrase_verify_eligible("Digikal")
+}
+
+test "dg verify filename phrase rejects insufficient token coverage" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&q=TILT+I+DREAM" }, 200, "{\"results\":[{\"id\":802,\"type\":\"release\",\"title\":\"Sebastian Gamboa - Comin'\",\"year\":\"2012\"}]}")
+        http.ClientStubCtrl.on_get("/releases/802", 200, "{\"id\":802,\"title\":\"Comin'\",\"artists\":[{\"name\":\"Sebastian Gamboa\"}],\"released\":\"2012-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Comin'\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"File\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/802\"}")
+        let seed: Canonical = std.Default.default()
+        let gate: RateGate = rate_gate_new(0u64)
+        let verified: Option<DgLookup> = dg_verify_filename_phrase(mut gate, "token", seed, "TILT I DREAM", "TILT I DREAM", .None, "", "", "")?
+        assert verified.is_none()
+    }
+}
+
+test "cmd discogs and batch share separatorless filename verification parity" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/cli")?
+        std.sys.Fs.make_dir_all("/batch")?
+        let cli_file: str = "/cli/130 5A TILT I DREAM.mp3"
+        let batch_file: str = "/batch/130 5A TILT I DREAM.mp3"
+        std.sys.Fs.write(cli_file.clone(), untagged_mp3_fixture())?
+        std.sys.Fs.write(batch_file.clone(), untagged_mp3_fixture())?
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&q=TILT+I+DREAM" }, 200, "{\"results\":[{\"id\":801,\"type\":\"release\",\"title\":\"Tilt - I Dream\",\"year\":\"1995\"}]}")
+        http.ClientStubCtrl.on_get("/releases/801", 200, "{\"id\":801,\"title\":\"I Dream\",\"artists\":[{\"name\":\"Tilt\"}],\"released\":\"1995-01-01\",\"genres\":[\"Electronic\"],\"styles\":[\"House\"],\"tracklist\":[{\"position\":\"1\",\"title\":\"I Dream\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/801\"}")
+
+        let cli_rc: u8 = cmd_discogs(cli_file, .Some("token"), 0u64, true, false, true, .None, false, .None, .None, 0.8, .None, false, [], true, "", "", "")
+        assert cli_rc == 0u8
+        let cli_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert cli_out.contains("\"release_id\":801")
+        assert cli_out.contains("filename: no external audio match; verified 'Tilt - I Dream' on Discogs")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let manifest: str = "{\"dry_run\":true,\"filename_hints\":true,\"discogs\":{\"token\":\"token\",\"interval_ms\":0},\"operations\":[{\"file\":\"/batch/130 5A TILT I DREAM.mp3\",\"patch\":{},\"discogs\":true}]}"
+        std.sys.Fs.write("/batch/manifest.json", std.bytes.of_str(manifest))?
+        let batch_rc: u8 = cmd_batch("/batch/manifest.json")
+        assert batch_rc == 0u8
+        let batch_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert batch_out.contains("\"release_id\":801")
+        assert batch_out.contains("filename: no external audio match; verified 'Tilt - I Dream' on Discogs")
+    }
+}
+
+test "multispace filename evidence verifies conflicting recognizer on discogs" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/Fire   You Got Fire (Vocal Version).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Fire&track=You+Got+Fire" }, 200, "{\"results\":[{\"id\":803,\"type\":\"release\",\"title\":\"Fire - You Got Fire\",\"year\":\"1994\"}]}")
+        http.ClientStubCtrl.on_get("/releases/803", 200, "{\"id\":803,\"title\":\"You Got Fire\",\"artists\":[{\"name\":\"Fire\"}],\"released\":\"1994-01-01\",\"genres\":[\"Electronic\"],\"styles\":[\"House\"],\"tracklist\":[{\"position\":\"1\",\"title\":\"You Got Fire (Vocal Version)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/803\"}")
+        let seed: Canonical = std.Default.default()
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Jocelyn Brown".clone(), title: "Love's Gonna Get You".clone(), album: "".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let index: SiblingIndex = lazy_sibling_index([])
+        let resolution: LookupResolution = resolve_discogs_lookup(mut gate, "token", target, seed, .None, .None, .None, .Some(rec), "", "", "", false, true, mut index)?
+        assert resolution.lookup.release.id == 803u64
+        assert resolution.lookup.patch.artist == .Some("Fire")
+        assert resolution.lookup.patch.title == .Some("You Got Fire (Vocal Version)")
+        assert resolution.notes.contains("recognizer: hit 'Jocelyn Brown - Love's Gonna Get You' conflicts with local hint 'Fire - You Got Fire (Vocal Version)'; verifying local hint on Discogs")
+        assert !discogs_unsafe(resolution.lookup.clone(), resolution.title_known.clone())
+    }
+}
+
+test "single-space separatorless fire filename verifies on discogs" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/Fire You Got Fire (Vocal Version).mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&q=Fire+You+Got+Fire" }, 200, "{\"results\":[{\"id\":803,\"type\":\"release\",\"title\":\"Fire - You Got Fire\",\"year\":\"1994\"}]}")
+        http.ClientStubCtrl.on_get("/releases/803", 200, "{\"id\":803,\"title\":\"You Got Fire\",\"artists\":[{\"name\":\"Fire\"}],\"released\":\"1994-01-01\",\"genres\":[\"Electronic\"],\"styles\":[\"House\"],\"tracklist\":[{\"position\":\"1\",\"title\":\"You Got Fire (Vocal Version)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/803\"}")
+        let seed: Canonical = std.Default.default()
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Jocelyn Brown".clone(), title: "Love's Gonna Get You".clone(), album: "".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let index: SiblingIndex = lazy_sibling_index([])
+        let resolution: LookupResolution = resolve_discogs_lookup(mut gate, "token", target, seed, .None, .None, .None, .Some(rec), "", "", "", false, true, mut index)?
+        assert resolution.lookup.release.id == 803u64
+        assert resolution.lookup.patch.artist == .Some("Fire")
+        assert resolution.lookup.patch.title == .Some("You Got Fire (Vocal Version)")
+        assert resolution.notes.contains("recognizer: hit 'Jocelyn Brown - Love's Gonna Get You' conflicts with filename 'Fire You Got Fire'; verified 'Fire - You Got Fire (Vocal Version)' on Discogs")
+    }
+}
+
+test "overlapping separatorless filename does not trigger free text rescue" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/ANIMALS BABY LET ME TAKE YOU HOME.mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=The+Animals&track=Baby+Let+Me+Take+You+Home" }, 200, "{\"results\":[{\"id\":901,\"type\":\"release\",\"title\":\"The Animals - Baby Let Me Take You Home\",\"year\":\"1964\"}]}")
+        http.ClientStubCtrl.on_get("/releases/901", 200, "{\"id\":901,\"title\":\"Baby Let Me Take You Home\",\"artists\":[{\"name\":\"The Animals\"}],\"released\":\"1964-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Baby Let Me Take You Home\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/901\"}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&q=ANIMALS+BABY+LET+ME+TAKE+YOU+HOME" }, 200, "{\"results\":[{\"id\":902,\"type\":\"release\",\"title\":\"The Animals - Baby Let Me Take You Home\",\"year\":\"1964\"}]}")
+        http.ClientStubCtrl.on_get("/releases/902", 200, "{\"id\":902,\"title\":\"Baby Let Me Take You Home\",\"artists\":[{\"name\":\"The Animals\"}],\"released\":\"1964-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Baby Let Me Take You Home\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/902\"}")
+        let seed: Canonical = std.Default.default()
+        let rec: RecognizerInfo = RecognizerInfo { artist: "The Animals".clone(), title: "Baby Let Me Take You Home".clone(), album: "".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let index: SiblingIndex = lazy_sibling_index([])
+        let resolution: LookupResolution = resolve_discogs_lookup(mut gate, "token", target, seed, .None, .None, .None, .Some(rec), "", "", "", false, true, mut index)?
+        assert resolution.lookup.release.id == 901u64
+        assert resolution.lookup.release.id != 902u64
+        assert !resolution.notes.contains("filename: no external audio match; verified 'The Animals - Baby Let Me Take You Home' on Discogs")
     }
 }

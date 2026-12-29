@@ -269,6 +269,57 @@ fn norm_track(s: str) -> str {
     res
 }
 
+/// Distinct normalized whitespace-separated tokens in first-use order.
+pub fn distinct_norm_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in norm_track(s).split(" ") {
+        if tok.len > 0u64 && !out.contains(tok.clone()) { out.push(tok.clone()) }
+    }
+    out
+}
+
+/// True for a normalized token that carries useful identity evidence. This
+/// mirrors the conservative local-evidence stopword rules.
+fn meaningful_verify_token(tok: str) -> bool {
+    if tok.len < 2u64 { return false }
+    tok != "the" && tok != "and" && tok != "feat" && tok != "ft" && tok != "pres"
+        && tok != "vs" && tok != "of" && tok != "a" && tok != "an" && tok != "to"
+        && tok != "you" && tok != "your" && tok != "yours" && tok != "me" && tok != "my"
+        && tok != "mine" && tok != "we" && tok != "us" && tok != "our" && tok != "ours"
+        && tok != "he" && tok != "him" && tok != "his" && tok != "she" && tok != "her"
+        && tok != "hers" && tok != "it" && tok != "its" && tok != "they" && tok != "them"
+        && tok != "their" && tok != "theirs" && tok != "in" && tok != "on" && tok != "at"
+        && tok != "for" && tok != "with" && tok != "by" && tok != "from" && tok != "as"
+        && tok != "is" && tok != "are" && tok != "was" && tok != "were" && tok != "be"
+        && tok != "been" && tok != "being" && tok != "do" && tok != "does" && tok != "did"
+        && tok != "done" && tok != "have" && tok != "has" && tok != "had" && tok != "having"
+        && tok != "this" && tok != "that" && tok != "these" && tok != "those" && tok != "there"
+        && tok != "here" && tok != "up" && tok != "down" && tok != "out" && tok != "over"
+        && tok != "under" && tok != "again" && tok != "not" && tok != "no" && tok != "nor"
+        && tok != "or" && tok != "but" && tok != "if" && tok != "then" && tok != "than"
+        && tok != "so" && tok != "such"
+}
+
+/// Distinct normalized non-stopword tokens in first-use order.
+pub fn distinct_meaningful_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in distinct_norm_tokens(s) {
+        if meaningful_verify_token(tok.clone()) { out.push(tok.clone()) }
+    }
+    out
+}
+
+/// Number of distinct meaningful tokens shared by two free-text strings.
+pub fn shared_meaningful_token_count(a: str, b: str) -> u64 {
+    let at: Vec<str> = distinct_meaningful_tokens(a)
+    let bt: Vec<str> = distinct_meaningful_tokens(b)
+    let n: u64 = 0u64
+    for tok in at {
+        if bt.contains(tok.clone()) { n += 1u64 }
+    }
+    n
+}
+
 fn ascii_space_byte(b: u8) -> bool {
     b == 32u8 || b == 9u8
 }
@@ -580,8 +631,8 @@ fn collapse_spaces(s: str) -> str {
 }
 
 /// Removes junk parenthesized/bracketed ripper metadata while preserving
-/// musical mix/version descriptors.
-fn strip_junk_descriptors(s: str) -> str {
+/// musical mix/version descriptors and internal whitespace runs.
+fn strip_junk_descriptors_uncollapsed(s: str) -> str {
     let out: str = ""
     let in_desc: bool = false
     let bracket: bool = false
@@ -618,7 +669,13 @@ fn strip_junk_descriptors(s: str) -> str {
         out.push_char(opener)
         out.push(inner)
     }
-    collapse_spaces(out)
+    out
+}
+
+/// Removes junk parenthesized/bracketed ripper metadata while preserving
+/// musical mix/version descriptors.
+fn strip_junk_descriptors(s: str) -> str {
+    collapse_spaces(strip_junk_descriptors_uncollapsed(s))
 }
 
 /// Cleans DJ/ripper filename debris for Discogs search and track matching.
@@ -1647,6 +1704,114 @@ fn dg_evaluate_search(mut gate: RateGate, token: str, terms: DgSearchTerms, q: D
         out.push(eval_release(rel, q, file_s))
     }
     out
+}
+
+/// Removes a leading release-artist prefix from a separator-less filename in
+/// normalized space, leaving the likely track title plus any mix/version words
+/// for normal tracklist scoring. If the filename does not start with that
+/// artist, the original phrase is retained.
+fn filename_track_match_title(full_title: str, artist: str) -> str {
+    let nf: str = norm_track(full_title)
+    let na: str = norm_track(artist)
+    if nf.len == 0u64 || na.len == 0u64 || nf.len <= na.len + 1u64 { return full_title.clone() }
+    if !nf.starts_with(na.clone()) { return full_title.clone() }
+    if nf.byte(na.len) != 32u8 { return full_title.clone() }
+    nf[na.len + 1u64..nf.len].clone()
+}
+
+/// Strict token-coverage check for separator-less filename verification. The
+/// release artist and matched track title must each cover at least one
+/// meaningful filename token, and together cover at least 80% of those tokens.
+fn filename_release_token_coverage(phrase: str, rel: DgRelease, hit: DgTrackHit) -> bool {
+    let want: Vec<str> = distinct_meaningful_tokens(phrase)
+    if want.len() == 0u64 { return false }
+    let artist_tokens: Vec<str> = distinct_norm_tokens(artist_names(rel))
+    let track_tokens: Vec<str> = distinct_norm_tokens(hit.title)
+    let covered: u64 = 0u64
+    let artist_covered: bool = false
+    let track_covered: bool = false
+    for tok in want.clone() {
+        let in_artist: bool = artist_tokens.contains(tok.clone())
+        let in_track: bool = track_tokens.contains(tok.clone())
+        if in_artist { artist_covered = true }
+        if in_track { track_covered = true }
+        if in_artist || in_track { covered += 1u64 }
+    }
+    artist_covered && track_covered && covered * 5u64 >= want.len() * 4u64
+}
+
+/// Verifies a separator-less multi-word filename phrase with a free-text
+/// Discogs search. Unlike the normal fallback ladder, a result is adopted only
+/// when the fetched release has a tracklist hit and strict artist+track token
+/// coverage of the filename phrase. Returns `.None` when no candidate proves
+/// the phrase, allowing the caller to keep opaque or mislabeled files unchanged.
+pub fn dg_verify_filename_phrase(
+    mut gate: RateGate,
+    token: str,
+    c: Canonical,
+    phrase: str,
+    full_title: str,
+    file_s: Option<f64>,
+    genre: str,
+    style: str,
+    year: str,
+) -> Option<DgLookup> needs { http.Client, std.sys.Clock } fails { AppError } {
+    let filters: DgSearchFilters = DgSearchFilters {
+        genre: std.text.trim(genre),
+        style: std.text.trim(style),
+        year: std.text.trim(year),
+    }
+    let query: DgQuery = DgQuery { artist: "", album: "", title: full_title.clone() }
+    let cands: Vec<DgCand> = dg_evaluate_search(mut gate, token, q_terms(phrase.clone()), query, file_s, filters)?
+    let best_idx: Option<u64> = .None
+    for i in 0..cands.len() {
+        let cand: DgCand = cands[i].clone()
+        let match_title: str = filename_track_match_title(full_title.clone(), artist_names(cand.release.clone()))
+        match match_release_track(cand.release.clone(), match_title, file_s) {
+            .Some(rematched) => {
+                let old_score: u64 = match cand.hit.clone() {
+                    .Some(old) => old.score,
+                    .None => 0u64,
+                }
+                if rematched.score >= old_score { cand.hit = .Some(rematched) }
+            },
+            .None => (),
+        }
+        cands.set(i, cand.clone()) ?? ()
+        match cand.hit.clone() {
+            .Some(h) => {
+                if !filename_release_token_coverage(phrase.clone(), cand.release.clone(), h) { continue }
+                match best_idx {
+                    .Some(b) => {
+                        let cur: DgCand = cands[b].clone()
+                        if cand.score > cur.score || (cand.score == cur.score && cand.year < cur.year) {
+                            best_idx = .Some(i)
+                        }
+                    },
+                    .None => best_idx = .Some(i),
+                }
+            },
+            .None => (),
+        }
+    }
+    match best_idx {
+        .Some(b) => {
+            let best: DgCand = cands[b].clone()
+            let (patch, filled): (Patch, Vec<str>) = dg_build_patch(c, best.release.clone(), best.hit.clone(), .None, .None)
+            .Some(DgLookup {
+                release: best.release.clone(),
+                hit: best.hit.clone(),
+                patch,
+                filled,
+                confidence: 85.0,
+                confidence_level: "high",
+                candidates: cands,
+                source: "discogs",
+                warnings: [],
+            })
+        },
+        .None => .None,
+    }
 }
 
 /// A pass succeeds only when a fetched release has a real tracklist match and

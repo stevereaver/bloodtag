@@ -295,6 +295,42 @@ fn sibling_clean_filename(name: str) -> str {
     sibling_strip_catalog_prefix(discogs_clean_title(descriptors))
 }
 
+/// Cleans the same filename debris as [[sibling_clean_filename]] while
+/// preserving internal literal-space runs. Underscores intentionally remain
+/// untouched here so scene `__` separators cannot be mistaken for a
+/// multi-space artist/title delimiter.
+fn sibling_clean_filename_preserving_spaces(name: str) -> str {
+    let descriptors: str = sibling_space_before_descriptors(name)
+    let cur: str = strip_audio_extension(descriptors)
+    cur = strip_junk_descriptors_uncollapsed(cur)
+    cur = strip_bare_url_spam(cur)
+    cur = strip_leading_dj_prefixes(cur)
+    cur = strip_audio_extension(cur)
+    cur = strip_bare_url_spam(cur)
+    sibling_strip_catalog_prefix(std.text.trim(cur))
+}
+
+/// Splits a whitespace-preserving filename stem on the first run of two or
+/// more literal spaces. Both sides must look like safe identity evidence;
+/// otherwise the filename remains separator-less rather than guessing.
+fn split_multispace_filename_artist(stem: str) -> (str, str) {
+    let n: u64 = stem.len
+    if n < 5u64 { return ("", stem.clone()) }
+    for i in 0u64..n - 1u64 {
+        if stem.byte(i) != 32u8 || stem.byte(i + 1u64) != 32u8 { continue }
+        let end: u64 = i + 2u64
+        while end < n && stem.byte(end) == 32u8 { end += 1u64 }
+        let artist: str = collapse_spaces(std.text.trim(stem[0u64..i].clone()))
+        let title: str = collapse_spaces(std.text.trim(stem[end..n].clone()))
+        if artist.len == 0u64 || title.len == 0u64 { return ("", stem.clone()) }
+        if !sibling_title_artist_safe(artist.clone()) || url_spam_text(artist.clone()) { return ("", stem.clone()) }
+        let base: str = discogs_base_title(title.clone())
+        if !filename_title_specific(base.clone(), norm_track(base.clone())) { return ("", stem.clone()) }
+        return (artist, title)
+    }
+    ("", stem.clone())
+}
+
 /// Converts a trailing tight `-...mix` segment in a scene title into a normal
 /// parenthesized descriptor. Non-musical hyphens are left untouched.
 fn sibling_tight_mix_title(s: str) -> str {
@@ -376,6 +412,14 @@ fn split_filename_artist(cleaned: str) -> (str, str) {
 pub fn sibling_parse_filename(name: str) -> SiblingNameInfo {
     let cleaned: str = sibling_clean_filename(name)
     let (artist, raw_title): (str, str) = split_filename_artist(cleaned)
+    if artist.len == 0u64 {
+        let preserving: str = sibling_clean_filename_preserving_spaces(name)
+        let (multi_artist, multi_title): (str, str) = split_multispace_filename_artist(preserving)
+        if multi_artist.len > 0u64 {
+            artist = multi_artist
+            raw_title = multi_title
+        }
+    }
     let title: str = sibling_strip_scene_group(raw_title)
     let base: str = discogs_base_title(title)
     SiblingNameInfo {
