@@ -1,0 +1,216 @@
+name: Build bloodtag
+
+on:
+  workflow_dispatch:
+    inputs:
+      blood_version:
+        description: Blood compiler version
+        required: true
+        default: "0.0.24"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-bloodtag-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  LLVM_VERSION: "21.1.8"
+  LLVM_WIN64_ARCHIVE: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+  LLVM_WIN64_SHA256: "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47"
+
+jobs:
+  build:
+    name: ${{ matrix.artifact_name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            artifact_name: bloodtag-linux-x86_64
+            binary_name: bloodtag
+          - os: macos-15
+            artifact_name: bloodtag-macos-arm64
+            binary_name: bloodtag
+          - os: windows-2025
+            artifact_name: bloodtag-windows-x86_64
+            binary_name: bloodtag.exe
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Blood compiler (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          BLOOD_VERSION: ${{ inputs.blood_version }}
+        run: |
+          set -euo pipefail
+          installer="$RUNNER_TEMP/install-blood.sh"
+          curl -fsSL --retry 3 --retry-delay 5 \
+            "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" \
+            -o "$installer"
+          sh "$installer" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Install Blood compiler (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          BLOOD_VERSION: ${{ inputs.blood_version }}
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'install-blood.ps1'
+          $url = "https://raw.githubusercontent.com/anomalyco/blood/v$($env:BLOOD_VERSION)/tools/install/install.ps1"
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $installer $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Blood installer" }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File $installer -Version $env:BLOOD_VERSION -NoPathUpdate -SkipDoctor
+          if ($LASTEXITCODE -ne 0) { throw "Blood installer failed ($LASTEXITCODE)" }
+          $bloodBin = Join-Path $env:LOCALAPPDATA 'Programs\Blood\bin'
+          if (-not (Test-Path -LiteralPath (Join-Path $bloodBin 'blood.exe'))) { throw "Blood was not installed at $bloodBin" }
+          $bloodBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $bloodBin 'blood.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw "blood.exe --version failed ($LASTEXITCODE)" }
+
+      - name: Cache LLVM for Windows
+        if: runner.os == 'Windows'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\blood-ci-tools\llvm-${{ env.LLVM_VERSION }}
+          key: windows-llvm-${{ env.LLVM_VERSION }}-x64-${{ env.LLVM_WIN64_SHA256 }}
+
+      - name: Provision LLVM for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $llvmRoot = "C:\blood-ci-tools\llvm-$($env:LLVM_VERSION)"
+          $llvmBin = Join-Path $llvmRoot 'bin'
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin 'clang.exe'))) {
+            New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+            $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+            Write-Host "Downloading $url"
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM $($env:LLVM_VERSION)" }
+            $actualSha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualSha -ne $env:LLVM_WIN64_SHA256.ToLowerInvariant()) {
+              Remove-Item -LiteralPath $archive -Force
+              throw "LLVM $($env:LLVM_VERSION) SHA-256 mismatch: expected $($env:LLVM_WIN64_SHA256), got $actualSha"
+            }
+            tar.exe -xf $archive --strip-components=1 -C $llvmRoot
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract $archive" }
+            Remove-Item -LiteralPath $archive -Force
+          }
+          foreach ($req in @('clang.exe', 'lld-link.exe', 'llvm-objdump.exe', 'LLVM-C.dll')) {
+            $full = Join-Path $llvmBin $req
+            if (-not (Test-Path -LiteralPath $full)) { throw "Missing required LLVM component: $full" }
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_CC=$(Join-Path $llvmBin 'clang.exe')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_LLVM_DLL=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_LIBLLVM=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_WIN_DIRECT_LLD=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & (Join-Path $llvmBin 'clang.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw "clang.exe --version failed ($LASTEXITCODE)" }
+          & (Join-Path $llvmBin 'lld-link.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw "lld-link.exe --version failed ($LASTEXITCODE)" }
+
+      - name: Configure MSVC and Windows SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe not found at $vswhere" }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) { throw 'No Visual Studio installation with VC++ x64 tools found.' }
+          $devShellDll = Join-Path $vsPath 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll'
+          Import-Module $devShellDll
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $afterPath = $env:PATH -split ';'
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in $afterPath) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @('INCLUDE', 'LIB', 'LIBPATH', 'WindowsSdkDir', 'WindowsSDKVersion', 'VCToolsInstallDir')) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+          Write-Host "Configured Visual Studio at $vsPath with Windows SDK $($env:WindowsSDKVersion)"
+
+      - name: Check Clang (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -yqq --no-install-recommends clang lld
+          fi
+          clang --version | head -n 1
+          ld.lld --version | head -n 1
+
+      - name: Check Clang (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          xcrun --find clang >/dev/null
+          clang --version | head -n 1
+
+      - name: Build and smoke-test (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          COPYFILE_DISABLE: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p dist artifacts
+          blood check
+          blood build bloodtag.main -o "dist/${{ matrix.binary_name }}"
+          test -x "dist/${{ matrix.binary_name }}"
+          if [ "$(uname -s)" = Darwin ]; then
+            codesign --force --sign - --timestamp=none "dist/${{ matrix.binary_name }}"
+            codesign --verify --strict "dist/${{ matrix.binary_name }}"
+          fi
+          "./dist/${{ matrix.binary_name }}" --help >/dev/null
+          tar -C dist -czf "artifacts/${{ matrix.artifact_name }}.tar.gz" "${{ matrix.binary_name }}"
+          ls -lh "artifacts/${{ matrix.artifact_name }}.tar.gz"
+
+      - name: Build and smoke-test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          blood check
+          if ($LASTEXITCODE -ne 0) { throw "blood check failed ($LASTEXITCODE)" }
+          blood build bloodtag.main -o dist\bloodtag.exe
+          if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
+          if (-not (Test-Path -LiteralPath dist\bloodtag.exe)) { throw 'dist\bloodtag.exe was not produced' }
+          & .\dist\bloodtag.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "bloodtag.exe --help failed ($LASTEXITCODE)" }
+          Compress-Archive -LiteralPath .\dist\bloodtag.exe -DestinationPath .\artifacts\bloodtag-windows-x86_64.zip -Force
+          Get-Item .\artifacts\bloodtag-windows-x86_64.zip | Select-Object FullName, Length
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30
