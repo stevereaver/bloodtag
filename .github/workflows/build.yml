@@ -180,6 +180,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist artifacts
+          blood pkg fetch
           blood check
           blood build bloodtag.main -o "dist/${{ matrix.binary_name }}"
           test -x "dist/${{ matrix.binary_name }}"
@@ -197,6 +198,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed ($LASTEXITCODE)" }
           blood check
           if ($LASTEXITCODE -ne 0) { throw "blood check failed ($LASTEXITCODE)" }
           blood build bloodtag.main -o dist\bloodtag.exe

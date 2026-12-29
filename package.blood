@@ -1,6 +1,6 @@
 Package {
     name: "bloodtag"
-    version: "0.1.0"
+    version: "1.0.0"
     entry: "bloodtag.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
