@@ -1304,7 +1304,7 @@ test "ID3v2.2 rewrite upgrades to v2.4 and drops unknown three-byte frames" {
 
 test "artist matching uses token containment rather than substrings" {
     assert artist_level("Fire", "Earth, Wind & Fire") == 0u64
-    assert artist_level("Badman & N.D.X", "The Badman Presents N.D.X.") == 2u64
+    assert artist_level("Badman & N.D.X", "The Badman Presents N.D.X.") == 3u64
     assert artist_level("Fire", "Fire") == 3u64
 }
 
@@ -3362,7 +3362,7 @@ test "resolver verifies conflicting recognizer against filename hint" {
     }
 }
 
-test "resolver marks unverified conflicting recognizer unsafe" {
+test "resolver falls back to structured filename when conflicting recognizer is unverified" {
     provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/music")?
         let target: str = "/music/Angel Ace - 776 Miles (Arpegia Pres. Fast Distance Remix).mp3"
@@ -3374,11 +3374,12 @@ test "resolver marks unverified conflicting recognizer unsafe" {
         let gate: RateGate = rate_gate_new(0u64)
         let index: SiblingIndex = lazy_sibling_index([])
         let resolution: LookupResolution = resolve_discogs_lookup(mut gate, "token", target, seed, .None, .None, .None, .Some(rec), "", "", "", false, true, mut index)?
-        assert resolution.lookup.source == "recognizer"
-        assert resolution.lookup.recognizer_verified
-        assert resolution.lookup.local_conflict
-        assert discogs_unsafe(resolution.lookup.clone(), resolution.title_known.clone())
-        assert unsafe_message(resolution.lookup.clone(), resolution.title_known.clone()).contains("recognizer hit 'Dambrg - Between the waves' conflicts with local hint 'Angel Ace - 776 Miles (Arpegia Pres. Fast Distance Remix)'")
+        assert resolution.lookup.source == "filename"
+        assert !resolution.lookup.local_conflict
+        assert resolution.lookup.patch.artist == .Some("Angel Ace")
+        assert resolution.lookup.patch.title == .Some("776 Miles (Arpegia Pres. Fast Distance Remix)")
+        assert !discogs_unsafe(resolution.lookup.clone(), resolution.title_known.clone())
+        assert resolution.lookup.warnings.contains("discogs: no matching release; using structured filename artist/title")
     }
 }
 
@@ -3807,5 +3808,245 @@ test "overlapping separatorless filename does not trigger free text rescue" {
         assert resolution.lookup.release.id == 901u64
         assert resolution.lookup.release.id != 902u64
         assert !resolution.notes.contains("filename: no external audio match; verified 'The Animals - Baby Let Me Take You Home' on Discogs")
+    }
+}
+
+test "compilation placeholders never become artist hints or discogs search artists" {
+    assert placeholder_artist_value("VA")
+    assert placeholder_artist_value("V/A")
+    assert placeholder_artist_value("V.A.")
+    assert placeholder_artist_value("Various")
+    assert placeholder_artist_value("Various Artists")
+    let hc: Canonical = std.Default.default()
+    hc.artist = .Some("Jay Lumen")
+    hc.album_artist = .Some("Various Artists")
+    assert canonical_artist_hint(hc) == "Jay Lumen"
+    let vc: Canonical = std.Default.default()
+    vc.album_artist = .Some("VA")
+    assert canonical_artist_hint(vc) == ""
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Jay+Lumen&track=Full+House" }, 200, "{\"results\":[{\"id\":710,\"type\":\"release\",\"title\":\"Jay Lumen - Full House\",\"year\":\"2014\"}]}")
+        http.ClientStubCtrl.on_get("/releases/710", 200, "{\"id\":710,\"title\":\"Full House\",\"artists\":[{\"name\":\"Jay Lumen\"}],\"released\":\"2014-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Full House (Original Mix)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"File\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/710\"}")
+        let c: Canonical = std.Default.default()
+        c.artist = .Some("Jay Lumen")
+        c.album_artist = .Some("VA")
+        c.title = .Some("Full House (Original Mix)")
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 710u64
+        assert lookup.hit.is_some()
+        assert lookup.patch.album_artist.is_none()
+    }
+}
+
+test "contraction apostrophes normalize without an inserted space" {
+    assert norm_track("We're High") == "were high"
+    assert norm_track("Were High") == "were high"
+    assert norm_track("We’re High") == "were high"
+    assert norm_track("Damn' It") == "damn it"
+    assert track_score("Were High (DJ Madskillz Remix)", "We're High (DJ Madskillz Remix)") == 4u64
+}
+
+test "various artists compilation uses per-track artist credits" {
+    let rel: DgRelease = dg_release_fixture()
+    rel.title = "Let There Be House & In It Together Records - The Anthology 2020"
+    let release_artists: Vec<DgArtist> = []
+    release_artists.push(DgArtist { name: "Various" })
+    rel.artists = release_artists
+    let tracks: Vec<DgTrack> = []
+    tracks.push(dg_track("1", "You Got Me"))
+    let tr: DgTrack = dg_track("2", "You Got Me")
+    let track_artists: Vec<DgArtist> = []
+    track_artists.push(DgArtist { name: "84Bit" })
+    tr.artists = track_artists
+    tracks.push(tr)
+    rel.tracklist = tracks
+    let q: DgQuery = DgQuery { artist: "84Bit".clone(), album: "".clone(), title: "You Got Me".clone() }
+    let cand: DgCand = eval_release(rel.clone(), q, .None)
+    assert cand.score >= 70u64
+    assert confidence_level(cand.score) == "high"
+    match cand.hit.clone() {
+        .Some(h) => {
+            assert h.position == "2"
+            assert artist_names_list(h.artists.clone()) == "84Bit"
+        },
+        .None => assert false,
+    }
+    let parsed: DgRelease = std.json.decode<DgRelease>("{\"id\":1,\"title\":\"Anthology\",\"artists\":[{\"name\":\"Various\"}],\"tracklist\":[{\"position\":\"1\",\"title\":\"You Got Me\",\"type_\":\"track\",\"artists\":[{\"name\":\"84Bit\"}]}]}")?
+    assert parsed.tracklist[0].artists[0].name == "84Bit"
+    let c: Canonical = std.Default.default()
+    let (patch, filled): (Patch, Vec<str>) = dg_build_patch(c, rel, cand.hit, .None, .None)
+    assert patch.artist == .Some("84Bit")
+    assert patch.album_artist == .Some("Various")
+    assert filled.contains("artist")
+}
+
+test "multi artist credits normalize dotted initialisms connectors and order" {
+    assert artist_level("Pezzner, Aki Bergen feat. Terry Grant", "Aki Bergen & Pezzner Feat Terry Grant") == 3u64
+    assert artist_level("justin michael and phonic funk ft maiya", "Justin Michael & Phonic Funk Feat. Maiya") == 3u64
+    assert artist_level("badman & n.d.x", "The Badman Presents N.D.X.") == 3u64
+    assert artist_level("Fire", "Earth, Wind & Fire") == 0u64
+    assert artist_level("Aki Bergen", "Aki Bergen & Pezzner") == 2u64
+    assert primary_artist_credit("Pezzner, Aki Bergen feat. Terry Grant") == "Pezzner"
+    assert primary_artist_credit("justin michael and phonic funk ft maiya") == "justin michael"
+    assert primary_artist_credit("badman & n.d.x") == "badman"
+}
+
+test "relaxed primary artist pass discovers multi artist releases" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        dg_stub_empty_ladder("Pezzner, Aki Bergen feat. Terry Grant", "Tarareando")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&q=Pezzner+Tarareando" }, 200, "{\"results\":[{\"id\":720,\"type\":\"release\",\"title\":\"Aki Bergen & Pezzner Feat Terry Grant - Tarareando (The Remixes)\",\"year\":\"2011\"}]}")
+        http.ClientStubCtrl.on_get("/releases/720", 200, "{\"id\":720,\"title\":\"Tarareando (The Remixes)\",\"artists\":[{\"name\":\"Aki Bergen & Pezzner Feat Terry Grant\"}],\"released\":\"2011-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Tarareando\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"File\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/720\"}")
+        let c: Canonical = std.Default.default()
+        c.artist = .Some("Pezzner, Aki Bergen feat. Terry Grant")
+        c.title = .Some("Tarareando")
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 720u64
+        assert lookup.confidence_level == "high"
+    }
+}
+
+test "remaster and edition parentheticals do not weaken exact track matches" {
+    assert descriptor_is_reissue("2007 remastered")
+    assert descriptor_is_reissue("remastered 2011")
+    assert descriptor_is_reissue("single version")
+    assert descriptor_is_reissue("2007 single version")
+    assert descriptor_is_reissue("album version")
+    assert descriptor_is_reissue("album version 2011")
+    assert descriptor_is_reissue("deluxe")
+    assert !descriptor_is_reissue("club mix")
+    assert discogs_base_title("Ballroom Blitz (2007 Remastered)") == "Ballroom Blitz"
+    assert strip_suffix_descriptors("Ballroom Blitz (2007 Remastered)") == "Ballroom Blitz"
+    assert track_score("Ballroom Blitz (2007 Remastered)", "Ballroom Blitz") == 4u64
+}
+
+test "recognizer discogs preserves verified hit when file title is messy mashup" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=The+Drill&track=The+Drill" }, 200, "{\"results\":[{\"id\":730,\"type\":\"release\",\"title\":\"The Drill - The Drill\",\"year\":\"2006\"}]}")
+        http.ClientStubCtrl.on_get("/releases/730", 200, "{\"id\":730,\"title\":\"The Drill\",\"artists\":[{\"name\":\"The Drill\"}],\"released\":\"2006-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"The Drill (Radio Edit)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/730\"}")
+        let c: Canonical = std.Default.default()
+        c.title = .Some("08-the drill vs light My Fire ( Miguel Vieira rmx) [jett 09 2006]")
+        let rec: RecognizerInfo = RecognizerInfo { artist: "The Drill".clone(), title: "The Drill (Radio Edit)".clone(), album: "".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None, recognizer: .Some(rec) }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.source == "recognizer+discogs"
+        match lookup.hit {
+            .Some(h) => assert h.title == "The Drill (Radio Edit)",
+            .None => assert false,
+        }
+    }
+}
+
+test "superseded conflicting acoustid does not create local conflict when recognizer agrees by title" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/ACDC - Ballroom Blitz.mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=Surf+Punks&track=Ballroom+Blitz" }, 200, "{\"results\":[{\"id\":21,\"type\":\"release\",\"title\":\"Surf Punks - Ballroom Blitz\",\"year\":\"1982\"}]}")
+        http.ClientStubCtrl.on_get("/releases/21", 200, "{\"id\":21,\"title\":\"Ballroom Blitz\",\"artists\":[{\"name\":\"Surf Punks\"}],\"released\":\"1982-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Ballroom Blitz\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/21\"}")
+        let seed: Canonical = std.Default.default()
+        let aid: AidInfo = AidInfo {
+            artist: "AC/DC".clone(),
+            title: "Big Balls".clone(),
+            album: "".clone(),
+            album_is_compilation: false,
+            date: "".clone(),
+            duration_s: 200.0,
+            score: 0.97,
+            discogs_release_id: .None,
+            conflicting: true,
+            conflict_warning: "acoustid: conflicting recordings on fingerprint".clone(),
+        }
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Surf Punks".clone(), title: "Ballroom Blitz".clone(), album: "".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let index: SiblingIndex = lazy_sibling_index([])
+        let resolution: LookupResolution = resolve_discogs_lookup(mut gate, "token", target, seed, .None, .None, .Some(aid), .Some(rec), "", "", "", false, true, mut index)?
+        assert resolution.lookup.release.id == 21u64
+        assert resolution.lookup.source == "recognizer+discogs"
+        assert !resolution.lookup.local_conflict
+        assert !discogs_unsafe(resolution.lookup.clone(), resolution.title_known.clone())
+    }
+}
+
+test "filename fallback patch cleans raw artist title filenames" {
+    let fh: Option<FilenameHint> = infer_filename_hint("/music/031_Pino D'angelo - Evelonpapa Evelonmama.mp3")
+    assert fh.is_some()
+    match fh {
+        .Some(h) => {
+            assert h.artist == "Pino D'angelo"
+            assert h.title == "Evelonpapa Evelonmama"
+            let seed: Canonical = std.Default.default()
+            seed.title = .Some("031_Pino D'angelo - Evelonpapa Evelonmama")
+            let lookup: DgLookup = filename_fallback_lookup(seed, h.artist.clone(), h.title.clone())
+            assert lookup.source == "filename"
+            assert lookup.patch.artist == .Some("Pino D'angelo")
+            assert lookup.patch.album_artist == .Some("Pino D'angelo")
+            assert lookup.patch.title == .Some("Evelonpapa Evelonmama")
+            assert lookup.warnings.contains("discogs: no matching release; using structured filename artist/title")
+        },
+        .None => assert false,
+    }
+}
+
+test "resolver uses safe structured filename fallback instead of conflicting acoustid" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let target: str = "/music/031_Pino D'angelo - Evelonpapa Evelonmama.mp3"
+        std.sys.Fs.write(target.clone(), untagged_mp3_fixture())?
+        dg_stub_empty_ladder("Pino D'angelo", "Evelonpapa Evelonmama")
+        dg_stub_empty_ladder("The Real Thing", "You to Me Are Everything")
+        let seed: Canonical = std.Default.default()
+        let aid: AidInfo = AidInfo {
+            artist: "The Real Thing".clone(),
+            title: "You to Me Are Everything".clone(),
+            album: "".clone(),
+            album_is_compilation: false,
+            date: "".clone(),
+            duration_s: 200.0,
+            score: 0.97,
+            discogs_release_id: .None,
+            conflicting: true,
+            conflict_warning: "acoustid: conflicting recordings on fingerprint".clone(),
+        }
+        let gate: RateGate = rate_gate_new(0u64)
+        let index: SiblingIndex = lazy_sibling_index([])
+        let resolution: LookupResolution = resolve_discogs_lookup(mut gate, "token", target, seed, .None, .None, .Some(aid), .None, "", "", "", false, true, mut index)?
+        assert resolution.lookup.source == "filename"
+        assert resolution.lookup.patch.artist == .Some("Pino D'angelo")
+        assert resolution.lookup.patch.title == .Some("Evelonpapa Evelonmama")
+        assert resolution.lookup.warnings.contains("discogs: no matching release; using structured filename artist/title")
+        assert !discogs_unsafe(resolution.lookup.clone(), resolution.title_known.clone())
+    }
+}
+
+test "cmd discogs and batch share structured filename fallback parity" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/cli")?
+        std.sys.Fs.make_dir_all("/batch")?
+        let cli_file: str = "/cli/031_Pino D'angelo - Evelonpapa Evelonmama.mp3"
+        let batch_file: str = "/batch/031_Pino D'angelo - Evelonpapa Evelonmama.mp3"
+        std.sys.Fs.write(cli_file.clone(), untagged_mp3_fixture())?
+        std.sys.Fs.write(batch_file.clone(), untagged_mp3_fixture())?
+        dg_stub_empty_ladder("Pino D'angelo", "Evelonpapa Evelonmama")
+
+        let cli_rc: u8 = cmd_discogs(cli_file, .Some("token"), 0u64, true, false, true, .None, false, .None, .None, 0.8, .None, false, [], true, "", "", "")
+        assert cli_rc == 0u8
+        let cli_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert cli_out.contains("\"source\":\"filename\"")
+        assert cli_out.contains("discogs: no matching release; using structured filename artist/title")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let manifest: str = "{\"dry_run\":true,\"filename_hints\":true,\"discogs\":{\"token\":\"token\",\"interval_ms\":0},\"operations\":[{\"file\":\"/batch/031_Pino D'angelo - Evelonpapa Evelonmama.mp3\",\"patch\":{},\"discogs\":true}]}"
+        std.sys.Fs.write("/batch/manifest.json", std.bytes.of_str(manifest))?
+        let batch_rc: u8 = cmd_batch("/batch/manifest.json")
+        assert batch_rc == 0u8
+        let batch_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert batch_out.contains("\"source\":\"filename\"")
+        assert batch_out.contains("discogs: no matching release; using structured filename artist/title")
     }
 }

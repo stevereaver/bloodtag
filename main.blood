@@ -822,6 +822,7 @@ fn discogs_unsafe(l: DgLookup, title: str) -> bool {
     if l.local_conflict { return true }
     if l.source == "recognizer" && l.recognizer_verified { return false }
     if l.source == "acoustid" && l.acoustid_verified { return false }
+    if l.source == "filename" { return false }
     (title.len > 0u64 && l.hit.is_none()) || l.confidence_level == "low"
 }
 
@@ -880,9 +881,11 @@ fn recognizer_needed(acoustid_requested: bool, aid: Option<AidInfo>) -> bool {
 }
 
 fn canonical_artist_hint(c: Canonical) -> str {
+    let track_artist: str = opt_str(c.artist)
+    if track_artist.len > 0u64 && !placeholder_artist_value(track_artist.clone()) { return track_artist }
     let album_artist: str = opt_str(c.album_artist)
-    if album_artist.len > 0u64 { return album_artist }
-    opt_str(c.artist)
+    if album_artist.len > 0u64 && !placeholder_artist_value(album_artist.clone()) { return album_artist }
+    ""
 }
 
 fn real_title_hint_value(value: str) -> bool {
@@ -1293,6 +1296,72 @@ fn empty_patch() -> Patch {
     }
 }
 
+fn filename_raw_title_matches(value: str, artist: str, title: str) -> bool {
+    let clean: str = discogs_clean_title(value)
+    if clean.len == 0u64 { return false }
+    let dashed: str = artist.clone()
+    dashed.push(" - ")
+    dashed.push(title.clone())
+    let plain: str = artist.clone()
+    plain.push(" ")
+    plain.push(title.clone())
+    let n: str = norm_track(clean)
+    n == norm_track(dashed) || n == norm_track(plain)
+}
+
+fn filename_fallback_lookup(seed: Canonical, artist: str, title: str) -> DgLookup {
+    let p: Patch = empty_patch()
+    let filled: Vec<str> = []
+    if artist.len > 0u64 {
+        if field_empty(seed.clone(), "artist") {
+            p.artist = .Some(artist.clone())
+            filled.push("artist")
+        }
+        if field_empty(seed.clone(), "album_artist") {
+            p.album_artist = .Some(artist.clone())
+            filled.push("album_artist")
+        }
+    }
+    let seed_title: str = opt_str(seed.title)
+    if title.len > 0u64 && (field_empty(seed.clone(), "title") || filename_raw_title_matches(seed_title, artist.clone(), title.clone())) {
+        if p.title.is_none() {
+            p.title = .Some(title.clone())
+            filled.push("title")
+        }
+    }
+    let warnings: Vec<str> = []
+    warnings.push("discogs: no matching release; using structured filename artist/title")
+    DgLookup {
+        release: dg_release_empty(),
+        hit: .None,
+        patch: p,
+        filled,
+        confidence: 80.0,
+        confidence_level: "high",
+        candidates: [],
+        source: "filename",
+        warnings,
+    }
+}
+
+fn filename_audio_agrees(aid: Option<AidInfo>, recognizer: Option<RecognizerInfo>, artist: str, title: str) -> bool {
+    match recognizer {
+        .Some(r) => {
+            if r.artist.len > 0u64 && local_artist_overlap(r.artist.clone(), artist.clone()) { return true }
+            if r.title.len > 0u64 && local_title_overlap(r.title.clone(), title.clone()) { return true }
+        },
+        .None => (),
+    }
+    match aid {
+        .Some(a) => {
+            if a.artist.len > 0u64 && local_artist_overlap(a.artist.clone(), artist.clone()) { return true }
+            if a.title.len > 0u64 && local_title_overlap(a.title.clone(), title.clone()) { return true }
+        },
+        .None => (),
+    }
+    false
+}
+
 fn trusted_complete_noop_lookup() -> DgLookup {
     let warnings: Vec<str> = []
     warnings.push("discogs: no matching release; existing tags already complete")
@@ -1366,7 +1435,13 @@ fn resolve_discogs_lookup(
     let evidence: LocalEvidence = collect_local_evidence(seed.clone(), sibling_artist.clone(), sibling_title.clone(), filename_hint.clone())
     let effective_aid: Option<AidInfo> = aid.clone()
     let aid_conflict0: bool = match aid.clone() {
-        .Some(a) => external_hit_conflicts(a.artist.clone(), a.title.clone(), evidence.clone()),
+        .Some(a) => {
+            if a.conflicting && effective_recognizer.is_some() {
+                false
+            } else {
+                external_hit_conflicts(a.artist.clone(), a.title.clone(), evidence.clone())
+            }
+        },
         .None => false,
     }
     if trusted_identity && aid_conflict0 {
@@ -1427,6 +1502,9 @@ fn resolve_discogs_lookup(
 
     let title_known: str = resolution_title_known(seed.clone(), sibling_title.clone(), raw_filename_title.clone())
     let (external_artist, external_title, has_external): (str, str, bool) = external_identity(effective_aid.clone(), effective_recognizer.clone())
+    let structured_filename_hint: bool = filename_hints && raw_filename_artist.len > 0u64 && raw_filename_title.len > 0u64
+    let filename_audio_overlap: bool = structured_filename_hint && filename_audio_agrees(effective_aid.clone(), effective_recognizer.clone(), raw_filename_artist.clone(), raw_filename_title.clone())
+    let filename_fallback_allowed: bool = structured_filename_hint && !filename_audio_overlap && release_id.is_none()
 
     // Separator-less multi-word filenames have no structured artist evidence,
     // so the normal local-conflict check cannot protect them. When the primary
@@ -1530,6 +1608,8 @@ fn resolve_discogs_lookup(
                 push_unique_warning(mut notes, "discogs: no matching release; existing tags already complete")
                 let noop: DgLookup = trusted_complete_noop_lookup()
                 noop
+            } else if filename_fallback_allowed && e.code == "not_found" {
+                filename_fallback_lookup(seed.clone(), raw_filename_artist.clone(), raw_filename_title.clone())
             } else {
                 fail e
             }
@@ -1581,6 +1661,12 @@ fn resolve_discogs_lookup(
             },
             .Err(_) => (),
         }
+    }
+
+    let final_direct_unverified: bool = lookup.source == "recognizer"
+    let final_weak: bool = discogs_unsafe(lookup.clone(), title_known.clone()) || final_direct_unverified
+    if filename_fallback_allowed && final_weak {
+        lookup = filename_fallback_lookup(seed.clone(), raw_filename_artist.clone(), raw_filename_title.clone())
     }
 
     push_lookup_warnings(mut notes, lookup.clone())
