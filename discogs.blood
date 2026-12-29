@@ -1370,8 +1370,22 @@ fn dg_build_patch(c: Canonical, rel: DgRelease, hit: Option<DgTrackHit>, aid: Op
         .None => "",
     }
     let track_artist_names: str = if compilation_artist_placeholder(names.clone()) && hit_names.len > 0u64 { hit_names } else { names.clone() }
-    if track_artist_names.len > 0u64 && field_empty(c, "artist") {
-        p.artist = .Some(track_artist_names.clone())
+    let fallback_artist: str = ""
+    match aid.clone() {
+        .Some(a) => {
+            if a.artist.len > 0u64 && !placeholder_artist_value(a.artist.clone()) { fallback_artist = a.artist.clone() }
+        },
+        .None => (),
+    }
+    match recognizer.clone() {
+        .Some(r) => {
+            if r.artist.len > 0u64 && !placeholder_artist_value(r.artist.clone()) { fallback_artist = r.artist.clone() }
+        },
+        .None => (),
+    }
+    let patch_artist_names: str = if track_artist_names.len > 0u64 && !placeholder_artist_value(track_artist_names.clone()) { track_artist_names.clone() } else { fallback_artist.clone() }
+    if patch_artist_names.len > 0u64 && field_empty(c, "artist") {
+        p.artist = .Some(patch_artist_names.clone())
         filled.push("artist")
     }
     if names.len > 0u64 && field_empty(c, "album_artist") {
@@ -2179,15 +2193,17 @@ fn aid_build_patch(c: Canonical, aid: AidInfo) -> (Patch, Vec<str>) {
         clear: .None,
     }
     let filled: Vec<str> = []
-    if aid.artist.len > 0u64 {
-        if field_empty(c, "artist") {
+    let aid_artist_real: bool = aid.artist.len > 0u64 && !placeholder_artist_value(aid.artist.clone())
+    let writes_compilation_album: bool = aid.album_is_compilation && aid.album.len > 0u64 && field_empty(c.clone(), "album")
+    if aid_artist_real {
+        if field_empty(c.clone(), "artist") {
             p.artist = .Some(aid.artist.clone())
             filled.push("artist")
         }
-        if field_empty(c, "album_artist") {
-            p.album_artist = .Some(aid.artist.clone())
-            filled.push("album_artist")
-        }
+    }
+    if aid.artist.len > 0u64 && (aid_artist_real || writes_compilation_album) && field_empty(c.clone(), "album_artist") {
+        p.album_artist = .Some(aid.artist.clone())
+        filled.push("album_artist")
     }
     if aid.album.len > 0u64 && field_empty(c, "album") {
         p.album = .Some(aid.album.clone())
@@ -2248,7 +2264,7 @@ fn recognizer_build_patch(c: Canonical, r: RecognizerInfo) -> (Patch, Vec<str>) 
         clear: .None,
     }
     let filled: Vec<str> = []
-    if r.artist.len > 0u64 {
+    if r.artist.len > 0u64 && !placeholder_artist_value(r.artist.clone()) {
         if field_empty(c, "artist") {
             p.artist = .Some(r.artist.clone())
             filled.push("artist")
@@ -2365,7 +2381,7 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
     let file_s: Option<f64> = opts.duration_s
     match aid.clone() {
         .Some(a) => {
-            if a.artist.len > 0u64 { artist = a.artist.clone() }
+            if a.artist.len > 0u64 && !placeholder_artist_value(a.artist.clone()) { artist = a.artist.clone() }
             // Compilation album names are retained as metadata fallback, but
             // must not steer the Discogs search toward the compilation.
             if a.album.len > 0u64 && !a.album_is_compilation { album = a.album.clone() }
@@ -2393,7 +2409,7 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
         .Some(r) => {
             // The secondary recognizer is a fallback for missing or poisoned
             // AcoustID clusters, so its evidence takes precedence here.
-            if r.artist.len > 0u64 { artist = r.artist.clone() }
+            if r.artist.len > 0u64 && !placeholder_artist_value(r.artist.clone()) { artist = r.artist.clone() }
             if r.album.len > 0u64 { album = r.album.clone() }
             if r.title.len > 0u64 && !generic_track_title(r.title) {
                 title = r.title.clone()
@@ -2421,7 +2437,7 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
     }
     let recognizer_query_verified: bool = match recognizer.clone() {
         .Some(r) => source == "recognizer+discogs" && recognizer_confidence100(r.confidence) >= 80.0
-            && r.artist.len > 0u64 && r.title.len > 0u64,
+            && r.artist.len > 0u64 && !placeholder_artist_value(r.artist.clone()) && r.title.len > 0u64,
         .None => false,
     }
     let query: DgQuery = DgQuery { artist, album, title }
@@ -2453,7 +2469,7 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
             .Some(r) => {
                 let conf: f64 = recognizer_confidence100(r.confidence)
                 let lvl: str = if conf >= 70.0 { "high" } else if conf >= 40.0 { "medium" } else { "low" }
-                let verified: bool = conf >= 80.0 && r.artist.len > 0u64 && r.title.len > 0u64
+                let verified: bool = conf >= 80.0 && r.artist.len > 0u64 && !placeholder_artist_value(r.artist.clone()) && r.title.len > 0u64
                 let (patch, filled): (Patch, Vec<str>) = recognizer_build_patch(c, r)
                 let warnings: Vec<str> = []
                 if electronic_bias_used { warnings.push("discogs: biased artist-less search to genre 'Electronic' based on DJ metadata") }
@@ -2479,7 +2495,7 @@ pub fn dg_lookup(mut gate: RateGate, token: str, c: Canonical, opts: DgLookupOpt
                 let conf0: f64 = if a.score > 1.0 { 100.0 } else { a.score * 100.0 }
                 let conf: f64 = if a.conflicting && conf0 > 39.0 { 39.0 } else { conf0 }
                 let lvl: str = if conf >= 70.0 { "high" } else if conf >= 40.0 { "medium" } else { "low" }
-                let verified: bool = !a.conflicting && a.score >= a.min_score && a.artist.len > 0u64 && a.title.len > 0u64
+                let verified: bool = !a.conflicting && a.score >= a.min_score && a.artist.len > 0u64 && !placeholder_artist_value(a.artist.clone()) && a.title.len > 0u64
                 let warnings: Vec<str> = []
                 if electronic_bias_used { warnings.push("discogs: biased artist-less search to genre 'Electronic' based on DJ metadata") }
                 if a.conflicting {

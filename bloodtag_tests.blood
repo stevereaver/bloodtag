@@ -3946,6 +3946,161 @@ test "compilation placeholders never become artist hints or discogs search artis
     }
 }
 
+test "recognizer compilation placeholder is dropped from discogs artist query" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&track=Ek+Chatur+Naar" }, 200, "{\"results\":[{\"id\":801,\"type\":\"release\",\"title\":\"R. D. Burman - Padosan\",\"year\":\"1968\"}]}")
+        http.ClientStubCtrl.on_get("/releases/801", 200, "{\"id\":801,\"title\":\"Padosan\",\"artists\":[{\"name\":\"R. D. Burman\"}],\"released\":\"1968-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Ek Chatur Naar (Padosan)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/801\"}")
+        let c: Canonical = std.Default.default()
+        c.title = .Some("18 Track 18")
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Various Artists".clone(), title: "Ek Chatur Naar (Padosan)".clone(), album: "".clone(), genre: "Bollywood".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None, recognizer: .Some(rec) }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.source == "recognizer+discogs"
+        assert lookup.release.id == 801u64
+        assert lookup.hit.is_some()
+        assert lookup.patch.artist == .Some("R. D. Burman")
+        assert lookup.patch.album_artist == .Some("R. D. Burman")
+        assert lookup.patch.genre == .Some("Bollywood")
+        assert lookup.confidence == 55.0
+        assert lookup.confidence_level == "medium"
+    }
+}
+
+test "acoustid compilation placeholder is dropped from discogs artist query" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&track=Ek+Chatur+Naar" }, 200, "{\"results\":[{\"id\":803,\"type\":\"release\",\"title\":\"R. D. Burman - Padosan\",\"year\":\"1968\"}]}")
+        http.ClientStubCtrl.on_get("/releases/803", 200, "{\"id\":803,\"title\":\"Padosan\",\"artists\":[{\"name\":\"R. D. Burman\"}],\"released\":\"1968-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Ek Chatur Naar (Padosan)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/803\"}")
+        let c: Canonical = std.Default.default()
+        c.title = .Some("18 Track 18")
+        let aid: AidInfo = AidInfo {
+            artist: "Various Artists".clone(),
+            title: "Ek Chatur Naar (Padosan)".clone(),
+            album: "".clone(),
+            album_is_compilation: false,
+            date: "".clone(),
+            duration_s: 200.0,
+            score: 0.95,
+            discogs_release_id: .None,
+        }
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .Some(aid) }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.source == "acoustid+discogs"
+        assert lookup.release.id == 803u64
+        assert lookup.patch.artist == .Some("R. D. Burman")
+    }
+}
+
+test "recognizer compilation placeholder preserves sibling artist seed" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/database/search?type=release&per_page=25&artist=R.+D.+Burman&track=Ek+Chatur+Naar" }, 200, "{\"results\":[{\"id\":802,\"type\":\"release\",\"title\":\"R. D. Burman - Padosan\",\"year\":\"1968\"}]}")
+        http.ClientStubCtrl.on_get("/releases/802", 200, "{\"id\":802,\"title\":\"Padosan\",\"artists\":[{\"name\":\"R. D. Burman\"}],\"released\":\"1968-01-01\",\"tracklist\":[{\"position\":\"1\",\"title\":\"Ek Chatur Naar (Padosan)\",\"type_\":\"track\"}],\"formats\":[{\"name\":\"Vinyl\",\"qty\":\"1\"}],\"uri\":\"https://www.discogs.com/release/802\"}")
+        let c: Canonical = std.Default.default()
+        c.title = .Some("18 Track 18")
+        let rec: RecognizerInfo = RecognizerInfo { artist: "VA".clone(), title: "Ek Chatur Naar (Padosan)".clone(), album: "".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None, recognizer: .Some(rec), sibling_artist: "R. D. Burman".clone() }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.release.id == 802u64
+        assert lookup.patch.artist == .Some("R. D. Burman")
+    }
+}
+
+test "recognizer and acoustid placeholder artists are not written or treated as known" {
+    let c: Canonical = std.Default.default()
+    let rec: RecognizerInfo = RecognizerInfo { artist: "Various Artists".clone(), title: "Ek Chatur Naar (Padosan)".clone(), album: "".clone(), genre: "Bollywood".clone(), date: "1968-01-01".clone(), year: "1968".clone(), confidence: 0.95 }
+    let (rp, rfilled): (Patch, Vec<str>) = recognizer_build_patch(c.clone(), rec.clone())
+    assert rp.artist == .None
+    assert rp.album_artist == .None
+    assert rp.title == .Some("Ek Chatur Naar (Padosan)")
+    assert rp.genre == .Some("Bollywood")
+    assert rp.date == .Some("1968-01-01")
+    assert rp.year == .Some("1968")
+    assert !rfilled.contains("artist")
+    assert !rfilled.contains("album_artist")
+
+    let aid: AidInfo = AidInfo {
+        artist: "Various".clone(),
+        title: "Aid Title".clone(),
+        album: "Some Album".clone(),
+        album_is_compilation: false,
+        date: "".clone(),
+        duration_s: 200.0,
+        score: 0.95,
+        discogs_release_id: .None,
+    }
+    let (ap, afilled): (Patch, Vec<str>) = aid_build_patch(c.clone(), aid.clone())
+    assert ap.artist == .None
+    assert ap.album_artist == .None
+    assert !afilled.contains("artist")
+    assert !afilled.contains("album_artist")
+
+    let fh: FilenameHint = FilenameHint { artist: "File Artist".clone(), title: "File Title".clone(), base: "File Title".clone() }
+    assert sibling_hint_needed(c.clone(), .Some(aid.clone()), .Some(rec.clone()))
+    let (fa, ft): (str, str) = filename_hint_values(c.clone(), .Some(aid), .Some(rec), "", "", fh)
+    assert fa == "File Artist"
+    assert ft == ""
+}
+
+test "recognizer placeholder direct fallback is unverified and leaves artists empty" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        dg_stub_empty_ladder("", "Ek Chatur Naar (Padosan)")
+        let c: Canonical = std.Default.default()
+        c.title = .Some("Track 18")
+        let rec: RecognizerInfo = RecognizerInfo { artist: "Various Artists".clone(), title: "Ek Chatur Naar (Padosan)".clone(), album: "".clone(), genre: "Bollywood".clone(), confidence: 0.95 }
+        let gate: RateGate = rate_gate_new(0u64)
+        let opts: DgLookupOpts = DgLookupOpts { duration_s: .None, release_id: .None, aid: .None, recognizer: .Some(rec) }
+        let lookup: DgLookup = dg_lookup(mut gate, "token", c, opts)?
+        assert lookup.source == "recognizer"
+        assert !lookup.recognizer_verified
+        assert lookup.patch.artist == .None
+        assert lookup.patch.album_artist == .None
+        assert lookup.patch.title == .Some("Ek Chatur Naar (Padosan)")
+        assert lookup.patch.genre == .Some("Bollywood")
+    }
+}
+
+test "various compilation without track artist credit leaves track artist empty" {
+    let c: Canonical = std.Default.default()
+    let rel: DgRelease = dg_release_fixture()
+    rel.title = "Padosan"
+    let release_artists: Vec<DgArtist> = []
+    release_artists.push(DgArtist { name: "Various" })
+    rel.artists = release_artists
+    let hit: DgTrackHit = DgTrackHit {
+        number: 1u64,
+        total: 1u64,
+        disc: 1u64,
+        disc_total: 1u64,
+        title: "Ek Chatur Naar".clone(),
+        position: "1".clone(),
+        score: 4u64,
+        duration_s: .None,
+    }
+    let (patch, filled): (Patch, Vec<str>) = dg_build_patch(c.clone(), rel.clone(), .Some(hit.clone()), .None, .None)
+    assert patch.artist == .None
+    assert !filled.contains("artist")
+    assert patch.album_artist == .Some("Various")
+
+    let rec: RecognizerInfo = RecognizerInfo { artist: "R. D. Burman".clone(), title: "Ek Chatur Naar (Padosan)".clone(), album: "".clone(), confidence: 0.95 }
+    let (patch2, filled2): (Patch, Vec<str>) = dg_build_patch(c, rel, .Some(hit), .None, .Some(rec))
+    assert patch2.artist == .Some("R. D. Burman")
+    assert filled2.contains("artist")
+}
+
+test "various artist tags count as empty for replacement" {
+    let c: Canonical = std.Default.default()
+    c.artist = .Some("Various Artists")
+    assert field_empty(c.clone(), "artist")
+    c.artist = .Some("Various")
+    assert field_empty(c.clone(), "artist")
+    c.artist = .Some("VA")
+    assert field_empty(c.clone(), "artist")
+    c.artist = .Some("R. D. Burman")
+    assert !field_empty(c, "artist")
+}
+
 test "contraction apostrophes normalize without an inserted space" {
     assert norm_track("We're High") == "were high"
     assert norm_track("Were High") == "were high"
