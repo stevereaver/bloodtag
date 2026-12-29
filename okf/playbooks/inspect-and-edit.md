@@ -37,6 +37,8 @@ sources:
   byte-for-byte; FLAC non-comment blocks are preserved. ID3v2.2 input upgrades
   to v2.4 on write; unmappable three-character frames are reported and dropped
   with a warning rather than emitted corruptly.
-- Rejected rather than rewritten: ID3v2 extended headers, unsynchronisation,
-  compressed/encrypted frames. Non-MP3/FLAC inputs error `unsupported`.
+- ID3v2 unsynchronisation is decoded (tag-level on v2.2/v2.3, per-frame on
+  v2.4) and rewrites emit clean non-unsynchronised v2.4.
+- Rejected rather than rewritten: ID3v2 extended headers,
+  compressed/encrypted/grouped frames. Non-MP3/FLAC inputs error `unsupported`.
 - Output MP3 tags normalize to ID3v2.4 UTF-8 (including v2.2/v2.3 upgrades).

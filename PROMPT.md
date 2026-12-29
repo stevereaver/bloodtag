@@ -112,7 +112,7 @@ Wait for my confirmation before writing.
 Run a full `bloodtag validate` sweep across `<MUSIC_DIR>` (recursive) and classify every failing or problematic file without modifying or moving anything:
 1. 0-byte or all-zero corrupt audio files
 2. Unsupported or misnamed containers (e.g. `.wav`/`.m4a`/`.wma`, or WAV/MP4 files renamed `.mp3`)
-3. Unsupported ID3v2 features (extended headers, unsynchronisation, compressed/encrypted frames) or oversized files (>512 MB)
+3. Unsupported ID3v2 features (extended headers or compressed/encrypted/grouped frames)
 4. ID3v2.2 files that will drop unmappable 3-character frames if upgraded to ID3v2.4
 
 Save a structured report to `<OUTPUT_DIR>/library_triage.csv` and propose a safe reviewable script to quarantine only confirmed corrupt files into `<OUTPUT_DIR>/_quarantine` after I approve the list.

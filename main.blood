@@ -1,6 +1,7 @@
 namespace bloodtag
 
 const MAX_INPUT: u64 = 536870912u64
+const MAX_METADATA_INPUT: u64 = 67108864u64
 
 fn read_stdin() -> Vec<u8> needs { std.sys.Stdio } fails { std.sys.IoError } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -93,7 +94,7 @@ fn read_flac_metadata(fd: std.os.Fd, size: u64, probe: Vec<u8>) -> Vec<u8> needs
         if blen > size - pos {
             fail AppError { code: "malformed", message: "FLAC metadata block exceeds file" }
         }
-        if out.len() + blen > MAX_INPUT {
+        if out.len() + blen > MAX_METADATA_INPUT {
             fail AppError { code: "too_large", message: "metadata exceeds size limit" }
         }
         let body: Vec<u8> = fs_read_exact_range(fd, pos, blen)?
@@ -115,12 +116,11 @@ fn read_mp3_metadata(fd: std.os.Fd, size: u64, probe: Vec<u8>) -> Vec<u8> needs 
         let rest: Vec<u8> = fs_read_exact_range(fd, probe.len(), size - probe.len())?
         return combine_prefix_tail(probe, rest)
     }
-    let tail: Vec<u8> = read_id3v1_tail(fd, size)?
     let start: Option<u64> = mp3_stream_start(probe.view_of())
     match start {
         .Some(at) => {
             if at + 10u64 > probe.len() || probe[at] != 73u8 || probe[at + 1u64] != 68u8 || probe[at + 2u64] != 51u8 {
-                return combine_prefix_tail(probe, tail)
+                return combine_prefix_tail(probe, read_id3v1_tail(fd, size)?)
             }
             let flags: u64 = probe[at + 5u64].to_u64()
             let major: u64 = probe[at + 3u64].to_u64()
@@ -130,9 +130,10 @@ fn read_mp3_metadata(fd: std.os.Fd, size: u64, probe: Vec<u8>) -> Vec<u8> needs 
             if audio_start > size {
                 fail AppError { code: "malformed", message: "ID3v2 tag exceeds file" }
             }
-            if audio_start > MAX_INPUT {
+            if audio_start > MAX_METADATA_INPUT {
                 fail AppError { code: "too_large", message: "metadata exceeds size limit" }
             }
+            let tail: Vec<u8> = read_id3v1_tail(fd, size)?
             if tail.len() > 0u64 && audio_start > size - 128u64 {
                 fail AppError { code: "malformed", message: "ID3v2 tag exceeds file" }
             }
@@ -144,7 +145,7 @@ fn read_mp3_metadata(fd: std.os.Fd, size: u64, probe: Vec<u8>) -> Vec<u8> needs 
             }
             combine_prefix_tail(head, tail)
         },
-        .None => combine_prefix_tail(probe, tail),
+        .None => combine_prefix_tail(probe, read_id3v1_tail(fd, size)?),
     }
 }
 

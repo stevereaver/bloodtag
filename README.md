@@ -43,7 +43,7 @@ bloodtag discogs FILE [--token T] [--interval-ms N] [--release-id ID]
 
 ## Directory scanning
 
-`bloodtag scan DIR` inventories `.mp3` and `.flac` files (case-insensitive) without spawning per-file processes. It uses the same positioned metadata reads as `get`/`validate`, so large audio files are not loaded merely because their total size exceeds 512 MiB; only metadata header/block bytes are bounded.
+`bloodtag scan DIR` inventories `.mp3` and `.flac` files (case-insensitive) without spawning per-file processes. It uses the same positioned metadata reads as `get`/`validate`, so large audio files are not loaded merely because their total size exceeds 512 MiB; only metadata header/block bytes are bounded (at most 64 MiB of ID3v2/FLAC metadata).
 
 ```sh
 bloodtag scan E:\Music --csv library.csv --jsonl library.jsonl --progress
@@ -247,12 +247,14 @@ Failure:
 - After every write the file is re-parsed and the requested canonical fields plus preserved metadata are verified; mismatch exits 4.
 - MP3 detection and duration parsing scan past up to 64 KiB of leading zero padding before an `ID3` header or a valid MPEG frame sync; all-zero files and non-MP3 text inputs remain `unsupported`.
 - MP3 audio bytes, ID3v1 trailer, and unrecognized ID3v2.3/v2.4 frames are preserved byte-for-byte. ID3v1 is synchronized only when already present; it is never created. ID3v2.2 input is read and upgraded on write; unmappable three-character v2.2 frames are listed in `unsupported`, dropped rather than written corruptly into v2.4, and reported with a warning.
+- ID3v2 unsynchronisation is decoded on input: tag-level unsynchronisation for v2.2/v2.3 and per-frame unsynchronisation/data-length indicators for v2.4. Rewrites emit clean, non-unsynchronised ID3v2.4.
 - FLAC `STREAMINFO`, padding, seektable, application, cuesheet, and reserved blocks are preserved; Vorbis comment and picture blocks are rewritten.
-- Rejected rather than silently rewritten: ID3v2 extended headers, unsynchronisation, frame compression/encryption/grouping, ID3v1-only files are still editable (a new ID3v2.4 tag is prepended), non-FLAC/non-MP3 inputs.
+- Rejected rather than silently rewritten: ID3v2 extended headers, frame compression/encryption/grouping, and non-FLAC/non-MP3 inputs. ID3v1-only files are editable (a new ID3v2.4 tag is prepended).
 
 ## Limitations
 
 - Output tags are normalized to ID3v2.4 for MP3 (v2.2/v2.3 input is read and rewritten as v2.4 UTF-8). ID3v2.2 `PIC` frames are converted to APIC (`JPG`/`PNG` image formats become MIME types).
+- Read-only `get`/`validate`/`scan` inspection is positioned and is not limited by total audio-file size; metadata reads are capped at 64 MiB. Mutation paths (`set`, `batch`, `discogs`) still buffer whole files and retain the 512 MiB input cap.
 - Batch is all-or-nothing at the *validation* stage: every operation is parsed, patched, serialized, and verified in memory before any write. If an OS-level write fails mid-batch, earlier files may already be replaced; the error response identifies the failing file and per-file backups remain available for recovery.
 - Picture image bytes are accepted but never emitted in responses (metadata only).
 - `validate` checks parseability and canonical consistency; it does not prove writability.

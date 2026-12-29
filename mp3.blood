@@ -58,7 +58,7 @@ fn frame_flag_safe(flags: u64, major: u64) -> bool {
     if major == 3u64 {
         flags & 0xE0u64 == 0u64
     } else {
-        flags & 0x4Fu64 == 0u64
+        flags & 0x4Cu64 == 0u64
     }
 }
 
@@ -176,18 +176,12 @@ pub fn parse_mp3(move data: Vec<u8>) -> Mp3Doc fails { AppError, std.Malformed }
     }
     let flags: u64 = body[5u64].to_u64()
     if major == 2u64 {
-        if flags & 128u64 != 0u64 {
-            fail AppError { code: "unsupported", message: "ID3v2.2 unsynchronisation is not supported" }
-        }
         if flags & 64u64 != 0u64 {
             fail AppError { code: "unsupported", message: "ID3v2.2 compression is not supported" }
         }
     } else {
         if flags & 64u64 != 0u64 {
             fail AppError { code: "unsupported", message: "ID3v2 extended headers are not supported" }
-        }
-        if flags & 128u64 != 0u64 {
-            fail AppError { code: "unsupported", message: "ID3v2 unsynchronisation is not supported" }
         }
     }
     let size: u64 = synchsafe(body, 6u64)
@@ -205,20 +199,29 @@ pub fn parse_mp3(move data: Vec<u8>) -> Mp3Doc fails { AppError, std.Malformed }
     let frames: Vec<Mp3Frame> = []
     let unsupported: Vec<str> = []
     let warnings: Vec<str> = []
+    let tag_level_unsync: bool = major != 4u64 && flags & 128u64 != 0u64
+    let parsebuf: Vec<u8> = []
+    parsebuf.push_bytes(body[0u64..10u64].to_vec())
+    if tag_level_unsync {
+        parsebuf.push_bytes(deunsync(body[10u64..tag_end]))
+    } else {
+        parsebuf.push_bytes(body[10u64..tag_end].to_vec())
+    }
+    let parse_end: u64 = parsebuf.len()
     let pos: u64 = 10u64
     if major == 2u64 {
         // ID3v2.2 frame headers are six bytes: a three-character id and a
         // three-byte big-endian size. There are no frame flags.
-        while pos + 6u64 <= tag_end {
-            if is_zero_id3(body, pos) { break }
-            let id22: str = ascii3(body, pos)?
-            let fsize: u64 = be24(body, pos + 3u64)
+        while pos + 6u64 <= parse_end {
+            if is_zero_id3(parsebuf, pos) { break }
+            let id22: str = ascii3(parsebuf, pos)?
+            let fsize: u64 = be24(parsebuf, pos + 3u64)
             let bend: u64 = pos + 6u64 + fsize
-            if bend > tag_end {
+            if bend > parse_end {
                 fail AppError { code: "malformed", message: "ID3v2.2 frame exceeds tag" }
             }
             let mapped: str = v22_canonical_id(id22)
-            let fbody: Vec<u8> = body[pos + 6u64..bend].to_vec()
+            let fbody: Vec<u8> = parsebuf[pos + 6u64..bend].to_vec()
             if id22 == "PIC" {
                 fbody = pic_to_apic_body(move fbody)?
             }
@@ -230,19 +233,33 @@ pub fn parse_mp3(move data: Vec<u8>) -> Mp3Doc fails { AppError, std.Malformed }
             pos = bend
         }
     } else {
-        while pos + 10u64 <= tag_end {
-            if is_zero_id(body, pos) { break }
-            let id: str = ascii4(body, pos)?
-            let fsize: u64 = if major == 4u64 { synchsafe(body, pos + 4u64) } else { be32(body, pos + 4u64) }
-            let fflags: u64 = be16(body, pos + 8u64)
+        while pos + 10u64 <= parse_end {
+            if is_zero_id(parsebuf, pos) { break }
+            let id: str = ascii4(parsebuf, pos)?
+            let fsize: u64 = if major == 4u64 { synchsafe(parsebuf, pos + 4u64) } else { be32(parsebuf, pos + 4u64) }
+            let fflags: u64 = be16(parsebuf, pos + 8u64)
             if !frame_flag_safe(fflags, major) {
-                fail AppError { code: "unsupported", message: "ID3 frame compression, encryption, unsynchronisation, or grouping is not supported" }
+                fail AppError { code: "unsupported", message: "ID3 frame compression, encryption, or grouping is not supported" }
             }
             let bend: u64 = pos + 10u64 + fsize
-            if bend > tag_end {
+            if bend > parse_end {
                 fail AppError { code: "malformed", message: "ID3 frame exceeds tag" }
             }
-            frames.push(Mp3Frame { id: id.clone(), flags: fflags, body: body[pos + 10u64..bend].to_vec() })
+            let payload_at: u64 = pos + 10u64
+            let stored_flags: u64 = if major == 4u64 { fflags & (~3u64) } else { fflags }
+            if major == 4u64 && fflags & 1u64 != 0u64 {
+                if fsize < 4u64 {
+                    fail AppError { code: "malformed", message: "truncated ID3v2.4 data-length indicator" }
+                }
+                payload_at += 4u64
+            }
+            let raw_payload: Vec<u8> = parsebuf[payload_at..bend].to_vec()
+            let fbody: Vec<u8> = if major == 4u64 && (flags & 128u64 != 0u64 || fflags & 2u64 != 0u64) {
+                deunsync(raw_payload.view_of())
+            } else {
+                raw_payload
+            }
+            frames.push(Mp3Frame { id: id.clone(), flags: stored_flags, body: fbody })
             if !is_canonical_id(id) && !unsupported.contains(id.clone()) {
                 unsupported.push(id.clone())
             }

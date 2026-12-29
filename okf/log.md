@@ -11,3 +11,4 @@
 * **2026-12-28 real-world MP3 edge cases**: Documented resilient partial-decode `fpcalc` handling, bare URL/domain spam cleanup and placeholder backfill, scene-pack albumless Discogs retries, and non-fatal confident AcoustID no-release fallback.
 * **2026-12-28 hint fallback update**: Documented opt-in lowest-priority filename hints and two-tier recursive cross-directory sibling search with batch index caching.
 * **2026-12-29 scan inventory**: Added the `scan` command concept, CSV/JSONL inventory contract, aggregate summary response fields, scan exit-code semantics, and positioned large-file read behavior.
+* **2026-12-29 format compatibility update**: Documented ID3v2 unsynchronisation decoding (tag-level v2.2/v2.3, per-frame/data-length-indicator v2.4) and the 64 MiB metadata-only ceiling for read-only inspection of files larger than 512 MiB.

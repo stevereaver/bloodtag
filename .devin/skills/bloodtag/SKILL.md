@@ -322,8 +322,11 @@ self-contained executable/wrapper there; use batch `args` for an interpreter.
 - MP3 detection/duration parsing scan past up to 64 KiB of leading zero
   padding before an `ID3` header or valid MPEG frame sync. All-zero files and
   non-MP3 text inputs still error `unsupported`.
-- Rejected rather than rewritten: ID3v2 extended headers, unsynchronisation,
-  compressed/encrypted frames. Non-MP3/FLAC inputs error `unsupported`.
+- ID3v2 unsynchronisation is supported: tag-level for v2.2/v2.3 and per-frame
+  (including data-length indicators) for v2.4. Rewrites emit clean
+  non-unsynchronised ID3v2.4.
+- Rejected rather than rewritten: ID3v2 extended headers,
+  compressed/encrypted/grouped frames. Non-MP3/FLAC inputs error `unsupported`.
 - Output MP3 tags normalize to ID3v2.4 UTF-8 (including v2.2/v2.3 upgrades;
   v2.2 `PIC` becomes APIC with `image/jpeg`/`image/png` MIME types).
 

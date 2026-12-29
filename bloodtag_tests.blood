@@ -264,8 +264,9 @@ test "frame_flag_safe rejects v2.3 and v2.4 unsafe flags" {
     assert !frame_flag_safe(0x0040u64, 4u64)
     assert !frame_flag_safe(0x0008u64, 4u64)
     assert !frame_flag_safe(0x0004u64, 4u64)
-    assert !frame_flag_safe(0x0002u64, 4u64)
-    assert !frame_flag_safe(0x0001u64, 4u64)
+    assert frame_flag_safe(0x0002u64, 4u64)
+    assert frame_flag_safe(0x0001u64, 4u64)
+    assert frame_flag_safe(0x0003u64, 4u64)
     assert frame_flag_safe(0x0000u64, 3u64)
     assert frame_flag_safe(0x4000u64, 4u64)
 }
@@ -2323,4 +2324,386 @@ test "scan csv escaping quotes CR LF commas and embedded quotes" {
     assert scan_flatten_comment("a\r\nb\nc") == "a  b c"
     assert scan_rel_path("C:\\", "C:\\song.mp3") == "song.mp3"
     assert scan_rel_path("root/", "root/nested/song.mp3") == "nested/song.mp3"
+}
+
+
+fn test_unsync_encode(data: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < data.len() {
+        out.push(data[i])
+        if data[i] == 255u8 && i + 1u64 < data.len() && (data[i + 1u64] == 0u8 || data[i + 1u64] >= 224u8) {
+            out.push(0u8)
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn latin_text_body(text: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push(0u8)
+    body.push_bytes(std.bytes.of_str(text))
+    body
+}
+
+fn jpeg_test_bytes() -> Vec<u8> {
+    let image: Vec<u8> = []
+    image.push_bytes(b"\xff\xd8\xff\x00")
+    while image.len() < 241u64 { image.push(255u8) }
+    image
+}
+
+fn apic_test_body(move image: Vec<u8>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push(0u8)
+    body.push_bytes(b"image/jpeg")
+    body.push(0u8)
+    body.push(3u8)
+    body.push(0u8)
+    body.push_bytes(image)
+    body
+}
+
+fn pic22_test_body(move image: Vec<u8>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push(0u8)
+    body.push_bytes(b"JPG")
+    body.push(3u8)
+    body.push(0u8)
+    body.push_bytes(image)
+    body
+}
+
+fn frame23_raw(id: str, move body: Vec<u8>, flags: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(id))
+    let n: u64 = body.len()
+    out.push(((n >> 24u64) & 255u64).to_u8())
+    out.push(((n >> 16u64) & 255u64).to_u8())
+    out.push(((n >> 8u64) & 255u64).to_u8())
+    out.push((n & 255u64).to_u8())
+    out.push(((flags >> 8u64) & 255u64).to_u8())
+    out.push((flags & 255u64).to_u8())
+    out.push_bytes(body)
+    out
+}
+
+fn frame24_raw(id: str, move body: Vec<u8>, flags: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(id))
+    push_ss(mut out, body.len())
+    out.push(((flags >> 8u64) & 255u64).to_u8())
+    out.push((flags & 255u64).to_u8())
+    out.push_bytes(body)
+    out
+}
+
+fn mp3_v23_unsync_fixture() -> Vec<u8> {
+    let image: Vec<u8> = jpeg_test_bytes()
+    assert image.len() == 241u64
+    let apic: Vec<u8> = apic_test_body(image)
+    assert apic.len() == 255u64
+    let clean: Vec<u8> = []
+    clean.push_bytes(frame23_raw("TIT2", latin_text_body("Unsync Song"), 0u64))
+    clean.push_bytes(frame23_raw("APIC", apic, 0u64))
+    clean.push_bytes(frame23_raw("TPE1", latin_text_body("Unsync Artist"), 0u64))
+    let encoded: Vec<u8> = test_unsync_encode(clean)
+    let out: Vec<u8> = []
+    out.push_bytes(b"ID3")
+    out.push(3u8)
+    out.push(0u8)
+    out.push(0x80u8)
+    push_ss(mut out, encoded.len())
+    out.push_bytes(encoded)
+    out.push_bytes(b"\xff\xfb\x90\x64AUDIO-UNSYNC-V23")
+    out
+}
+
+fn mp3_v22_unsync_fixture() -> Vec<u8> {
+    let clean: Vec<u8> = []
+    clean.push_bytes(text22_frame("TT2", "V2 Unsync Song"))
+    clean.push_bytes(text22_frame("TP1", "V2 Unsync Artist"))
+    clean.push_bytes(frame22("PIC", pic22_test_body(jpeg_test_bytes())))
+    let encoded: Vec<u8> = test_unsync_encode(clean)
+    let out: Vec<u8> = []
+    out.push_bytes(b"ID3")
+    out.push(2u8)
+    out.push(0u8)
+    out.push(0x80u8)
+    push_ss(mut out, encoded.len())
+    out.push_bytes(encoded)
+    out.push_bytes(b"\xff\xfb\x90\x64AUDIO-UNSYNC-V22")
+    out
+}
+
+fn mp3_v24_frame_unsync_fixture() -> Vec<u8> {
+    let image1: Vec<u8> = []
+    image1.push_bytes(b"\xff\xd8\xff\x00IMAGE-ONE")
+    let image2: Vec<u8> = []
+    image2.push_bytes(b"\xff\xd8\xff\x00IMAGE-TWO")
+    let apic1: Vec<u8> = apic_test_body(image1)
+    let apic2: Vec<u8> = apic_test_body(image2)
+    let apic2_len: u64 = apic2.len()
+    let payload2: Vec<u8> = []
+    push_ss(mut payload2, apic2_len)
+    payload2.push_bytes(test_unsync_encode(apic2))
+    let unknown_clean: Vec<u8> = []
+    unknown_clean.push(1u8)
+    unknown_clean.push(255u8)
+    unknown_clean.push(0u8)
+    unknown_clean.push(2u8)
+    let tag: Vec<u8> = []
+    tag.push_bytes(frame24_raw("TIT2", latin_text_body("Frame Unsync Song"), 0u64))
+    tag.push_bytes(frame24_raw("APIC", test_unsync_encode(apic1), 0x02u64))
+    tag.push_bytes(frame24_raw("APIC", payload2, 0x03u64))
+    tag.push_bytes(frame24_raw("XXYZ", test_unsync_encode(unknown_clean), 0x02u64))
+    let out: Vec<u8> = []
+    out.push_bytes(b"ID3")
+    out.push(4u8)
+    out.push(0u8)
+    out.push(0u8)
+    push_ss(mut out, tag.len())
+    out.push_bytes(tag)
+    out.push_bytes(b"\xff\xfb\x90\x64AUDIO-UNSYNC-V24")
+    out
+}
+
+fn mp3_v24_header_unsync_fixture() -> Vec<u8> {
+    let payload_clean: Vec<u8> = []
+    payload_clean.push(7u8)
+    payload_clean.push(255u8)
+    payload_clean.push(0u8)
+    payload_clean.push(8u8)
+    let tag: Vec<u8> = []
+    tag.push_bytes(frame24_raw("TIT2", latin_text_body("Header Unsync Song"), 0u64))
+    tag.push_bytes(frame24_raw("XHDR", test_unsync_encode(payload_clean), 0u64))
+    let out: Vec<u8> = []
+    out.push_bytes(b"ID3")
+    out.push(4u8)
+    out.push(0u8)
+    out.push(0x80u8)
+    push_ss(mut out, tag.len())
+    out.push_bytes(tag)
+    out.push_bytes(b"\xff\xfb\x90\x64AUDIO-UNSYNC-HDR")
+    out
+}
+
+test "deunsync primitive collapses only FF 00 pairs" {
+    assert deunsync(b"\xff\x00") == b"\xff"
+    assert deunsync(b"\xff\x00\x00") == b"\xff\x00"
+    assert deunsync(b"\xff\xd8") == b"\xff\xd8"
+    assert deunsync(b"\xff") == b"\xff"
+    assert deunsync(b"A\xff\x00B\xff\xd8C\xff") == b"A\xffB\xff\xd8C\xff"
+}
+
+test "ID3v2.3 tag-level unsynchronisation parses and rewrites cleanly" {
+    let data: Vec<u8> = mp3_v23_unsync_fixture()
+    let doc: Mp3Doc = parse_mp3(data)?
+    assert doc.has_tag
+    assert doc.major == 3u64
+    assert doc.flags & 0x80u64 != 0u64
+    assert doc.frames.len() == 3u64
+    assert doc.audio == b"\xff\xfb\x90\x64AUDIO-UNSYNC-V23"
+    let c: Canonical = canonical_from_mp3(doc)?
+    assert c.title == .Some("Unsync Song")
+    assert c.artist == .Some("Unsync Artist")
+    assert c.pictures.len() == 1u64
+    assert c.pictures[0].mime_type == "image/jpeg"
+    assert c.pictures[0].data == jpeg_test_bytes()
+
+    let doc2: Mp3Doc = apply_patch_mp3(doc, c)
+    let bytes: Vec<u8> = serialize_mp3(doc2, c)?
+    assert bytes[5u64] == 0u8
+    assert verify_bytes("mp3", bytes.clone(), c)?
+    let clean: Mp3Doc = parse_mp3(bytes)?
+    assert clean.major == 4u64
+    assert clean.flags == 0u64
+    assert clean.audio == b"\xff\xfb\x90\x64AUDIO-UNSYNC-V23"
+    for i in 0..clean.frames.len() {
+        assert clean.frames[i].flags & 0x03u64 == 0u64
+    }
+    let c3: Canonical = canonical_from_mp3(clean)?
+    assert c3.pictures.len() == 1u64
+    assert c3.pictures[0].data == jpeg_test_bytes()
+}
+
+test "ID3v2.2 tag-level unsynchronisation parses and upgrades to v2.4" {
+    let doc: Mp3Doc = parse_mp3(mp3_v22_unsync_fixture())?
+    assert doc.has_tag
+    assert doc.major == 2u64
+    assert doc.flags & 0x80u64 != 0u64
+    assert doc.audio == b"\xff\xfb\x90\x64AUDIO-UNSYNC-V22"
+    let c: Canonical = canonical_from_mp3(doc)?
+    assert c.title == .Some("V2 Unsync Song")
+    assert c.artist == .Some("V2 Unsync Artist")
+    assert c.pictures.len() == 1u64
+    assert c.pictures[0].data == jpeg_test_bytes()
+    let doc2: Mp3Doc = apply_patch_mp3(doc, c)
+    let bytes: Vec<u8> = serialize_mp3(doc2, c)?
+    assert verify_bytes("mp3", bytes.clone(), c)?
+    let upgraded: Mp3Doc = parse_mp3(bytes)?
+    assert upgraded.major == 4u64
+    assert upgraded.flags == 0u64
+    assert upgraded.audio == b"\xff\xfb\x90\x64AUDIO-UNSYNC-V22"
+}
+
+test "ID3v2.4 per-frame unsynchronisation with optional data-length indicator" {
+    let doc: Mp3Doc = parse_mp3(mp3_v24_frame_unsync_fixture())?
+    assert doc.has_tag
+    assert doc.major == 4u64
+    assert doc.frames.len() == 4u64
+    assert doc.frames[1].id == "APIC"
+    assert doc.frames[1].flags == 0u64
+    assert doc.frames[2].id == "APIC"
+    assert doc.frames[2].flags == 0u64
+    assert doc.frames[3].id == "XXYZ"
+    assert doc.frames[3].flags == 0u64
+    assert doc.frames[3].body == b"\x01\xff\x00\x02"
+    assert doc.audio == b"\xff\xfb\x90\x64AUDIO-UNSYNC-V24"
+    let c: Canonical = canonical_from_mp3(doc)?
+    assert c.title == .Some("Frame Unsync Song")
+    assert c.pictures.len() == 2u64
+    assert c.pictures[0].data == b"\xff\xd8\xff\x00IMAGE-ONE"
+    assert c.pictures[1].data == b"\xff\xd8\xff\x00IMAGE-TWO"
+
+    let doc2: Mp3Doc = apply_patch_mp3(doc, c)
+    let bytes: Vec<u8> = serialize_mp3(doc2, c)?
+    assert bytes[5u64] == 0u8
+    assert verify_bytes("mp3", bytes.clone(), c)?
+    let rewritten: Mp3Doc = parse_mp3(bytes)?
+    assert rewritten.audio == b"\xff\xfb\x90\x64AUDIO-UNSYNC-V24"
+    let unknown_flags: u64 = 999u64
+    for i in 0..rewritten.frames.len() {
+        assert rewritten.frames[i].flags & 0x03u64 == 0u64
+        if rewritten.frames[i].id == "XXYZ" {
+            unknown_flags = rewritten.frames[i].flags
+            assert rewritten.frames[i].body == b"\x01\xff\x00\x02"
+        }
+    }
+    assert unknown_flags == 0u64
+}
+
+test "ID3v2.4 header unsynchronisation applies to unflagged frame payloads" {
+    let doc: Mp3Doc = parse_mp3(mp3_v24_header_unsync_fixture())?
+    assert doc.major == 4u64
+    assert doc.flags & 0x80u64 != 0u64
+    assert doc.frames.len() == 2u64
+    assert doc.frames[1].id == "XHDR"
+    assert doc.frames[1].flags == 0u64
+    assert doc.frames[1].body == b"\x07\xff\x00\x08"
+    let c: Canonical = canonical_from_mp3(doc)?
+    assert c.title == .Some("Header Unsync Song")
+}
+
+fn unsafe_v23_frame_fixture(flags: u64) -> Vec<u8> {
+    let tag: Vec<u8> = []
+    tag.push_bytes(frame23_raw("TIT2", latin_text_body("Unsafe"), flags))
+    let out: Vec<u8> = []
+    out.push_bytes(b"ID3")
+    out.push(3u8)
+    out.push(0u8)
+    out.push(0u8)
+    push_ss(mut out, tag.len())
+    out.push_bytes(tag)
+    out.push_bytes(b"\xff\xfb\x90\x64AUDIO")
+    out
+}
+
+fn unsafe_v24_frame_fixture(flags: u64) -> Vec<u8> {
+    let tag: Vec<u8> = []
+    tag.push_bytes(frame24_raw("TIT2", latin_text_body("Unsafe"), flags))
+    let out: Vec<u8> = []
+    out.push_bytes(b"ID3")
+    out.push(4u8)
+    out.push(0u8)
+    out.push(0u8)
+    push_ss(mut out, tag.len())
+    out.push_bytes(tag)
+    out.push_bytes(b"\xff\xfb\x90\x64AUDIO")
+    out
+}
+
+fn inspect_error_code(move data: Vec<u8>) -> str {
+    try {
+        let _doc: TagOk = inspect_bytes("x.mp3", data, "get")?
+        ""
+    } catch {
+        e => e.code.clone(),
+    }
+}
+
+test "compressed encrypted and grouped frames remain unsupported exit three" {
+    assert inspect_error_code(unsafe_v23_frame_fixture(0x80u64)) == "unsupported"
+    assert inspect_error_code(unsafe_v23_frame_fixture(0x40u64)) == "unsupported"
+    assert inspect_error_code(unsafe_v23_frame_fixture(0x20u64)) == "unsupported"
+    assert inspect_error_code(unsafe_v24_frame_fixture(0x08u64)) == "unsupported"
+    assert inspect_error_code(unsafe_v24_frame_fixture(0x04u64)) == "unsupported"
+    assert inspect_error_code(unsafe_v24_frame_fixture(0x40u64)) == "unsupported"
+    assert exit_for("unsupported") == 3u8
+}
+
+layer std.sys.Fs.ReportHugeSize: std.sys.Fs needs { std.sys.Fs } {
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        MAX_INPUT + 1u64
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at >= 4096u64 {
+            for _ in 0..len { into.push_byte(0u8) }
+            return len
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+fn mp3_oversize_metadata_header_fixture() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"ID3")
+    out.push(4u8)
+    out.push(0u8)
+    out.push(0u8)
+    push_ss(mut out, MAX_METADATA_INPUT + 1u64)
+    out.push_bytes(b"\xff\xfb\x90\x64AUDIO")
+    out
+}
+
+fn read_metadata_error_code(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let _data: Vec<u8> = fs_read_tag_metadata(path)?
+        ""
+    } catch {
+        e => e.code.clone(),
+    }
+}
+
+test "positioned read-only inspection ignores total file size over 512 MB" {
+    provide { std.sys.MemFs, std.sys.Fs.ReportHugeSize } {
+        std.sys.Fs.write("/huge-mix.flac", flac_fixture())?
+        let fd = std.sys.Fs.open("/huge-mix.flac", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert std.sys.Fs.size(fd)? == MAX_INPUT + 1u64
+        let partial: Vec<u8> = fs_read_tag_metadata("/huge-mix.flac")?
+        assert partial.len() < 1024u64
+        let row: TagOk = inspect_bytes("/huge-mix.flac", partial, "get")?
+        assert row.format == "flac"
+        assert row.fields.title == .Some("Song")
+        assert row.fields.artist == .Some("Someone")
+
+        std.sys.Fs.write("/huge-mix.mp3", mp3_fixture())?
+        let mp3_partial: Vec<u8> = fs_read_tag_metadata("/huge-mix.mp3")?
+        assert mp3_partial.len() < 1024u64
+        let mp3_row: TagOk = inspect_bytes("/huge-mix.mp3", mp3_partial, "validate")?
+        assert mp3_row.format == "mp3"
+        assert mp3_row.version == .Some("2.4")
+        assert mp3_row.fields.title == .Some("Song")
+        assert mp3_row.fields.artist == .Some("Artist")
+    }
+}
+
+test "positioned metadata reads cap oversized declared metadata" {
+    provide { std.sys.MemFs, std.sys.Fs.ReportHugeSize } {
+        std.sys.Fs.write("/oversize-metadata.mp3", mp3_oversize_metadata_header_fixture())?
+        assert read_metadata_error_code("/oversize-metadata.mp3") == "too_large"
+    }
 }

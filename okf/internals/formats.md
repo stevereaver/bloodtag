@@ -33,6 +33,9 @@ sources:
   padding before an `ID3` header or a valid MPEG frame sync (including valid
   layer/bitrate bits). Files that are entirely zero padding, or non-MP3 text,
   remain `unsupported`.
+- ID3v2 unsynchronisation is decoded on input: tag-level unsynchronisation
+  for v2.2/v2.3 and per-frame unsynchronisation/data-length indicators for
+  v2.4. Rewrites emit clean, non-unsynchronised ID3v2.4.
 - Numeric ID3 genre references in `TCON` are decoded with the standard
   ID3v1/Winamp table (0..191): bare `(31)` becomes `Trance`, while an explicit
   trailing refinement such as `(17)Alt Rock` wins and becomes `Alt Rock`.
@@ -52,8 +55,9 @@ sources:
 Read-only inspection (`get`, `validate`, and `scan`) uses positioned reads for
 only the metadata-bearing regions: the FLAC metadata chain, or the MP3 leading
 probe/ID3v2 tag plus the ID3v1 tail. Total audio file size therefore does not
-trigger the 512 MiB input cap; the cap applies to metadata bytes actually read.
-Full reads remain in effect for mutation/discogs duration paths that need them.
+trigger the 512 MiB whole-file input cap; metadata reads are instead capped at
+64 MiB so corrupt or pathological metadata remains bounded. Full reads and the
+512 MiB cap remain in effect for mutation/discogs duration paths that need them.
 
 # Write pipeline
 
@@ -70,7 +74,6 @@ creation; `--force` still validates syntax and fields.
 # Rejected rather than rewritten
 
 - ID3v2 extended headers (v2.3/v2.4)
-- Unsynchronisation (all supported major versions)
 - ID3v2.2 compression, and v2.3/v2.4 frame compression/encryption/grouping
 - Non-FLAC/non-MP3 inputs (`unsupported`, exit 3)
 

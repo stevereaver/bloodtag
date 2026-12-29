@@ -19,7 +19,7 @@ Recursively inventories `.mp3` and `.flac` files by default, using the same
 positioned metadata reader as `get`/`validate`. Directory traversal skips
 `$RECYCLE.BIN`, `System Volume Information`, `found.000`, and `.git`
 case-insensitively. Large audio files are not rejected merely because total
-file size exceeds 512 MiB; only metadata bytes read are bounded.
+file size exceeds 512 MiB; only metadata bytes read are bounded (at most 64 MiB).
 
 - `--no-recursive` scans only immediate children of `DIR`.
 - `--all-audio` also includes `.m4a`, `.wav`, `.aif`, `.aiff`, `.wma`, `.ogg`,
